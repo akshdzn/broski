@@ -93,40 +93,63 @@ fn main() -> wry::Result<()> {
 
     let initial_size: LogicalSize<f64> = window.inner_size().to_logical(window.scale_factor());
 
+    // On Linux (especially Wayland), `build_as_child` fails with `UnsupportedWindowHandle`.
+    // `gtk::Fixed` inside tao's default vbox supports child webviews on both X11 and Wayland.
+    #[cfg(target_os = "linux")]
+    let fixed = {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        let vbox = window.default_vbox().expect("missing default gtk vbox");
+        let fixed = gtk::Fixed::new();
+        fixed.show_all();
+        vbox.pack_start(&fixed, true, true, 0);
+        fixed
+    };
+
+    #[cfg(target_os = "linux")]
+    let build_child = |builder: WebViewBuilder<'_>| {
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(&fixed)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let build_child = |builder: WebViewBuilder<'_>| builder.build_as_child(&window);
+
     let ipc_proxy = proxy.clone();
-    let toolbar = WebViewBuilder::new()
-        .with_html(TOOLBAR_HTML)
-        .with_bounds(toolbar_bounds(initial_size.width))
-        .with_ipc_handler(move |req| {
-            let msg = req.body();
-            let event = if let Some(target) = msg.strip_prefix("nav:") {
-                UserEvent::Navigate(target.to_string())
-            } else {
-                match msg.as_str() {
-                    "back" => UserEvent::Back,
-                    "forward" => UserEvent::Forward,
-                    "reload" => UserEvent::Reload,
-                    _ => return,
-                }
-            };
-            let _ = ipc_proxy.send_event(event);
-        })
-        .build_as_child(&window)?;
+    let toolbar = build_child(
+        WebViewBuilder::new()
+            .with_html(TOOLBAR_HTML)
+            .with_bounds(toolbar_bounds(initial_size.width))
+            .with_ipc_handler(move |req| {
+                let msg = req.body();
+                let event = if let Some(target) = msg.strip_prefix("nav:") {
+                    UserEvent::Navigate(target.to_string())
+                } else {
+                    match msg.as_str() {
+                        "back" => UserEvent::Back,
+                        "forward" => UserEvent::Forward,
+                        "reload" => UserEvent::Reload,
+                        _ => return,
+                    }
+                };
+                let _ = ipc_proxy.send_event(event);
+            }),
+    )?;
 
     let load_proxy = proxy.clone();
     let title_proxy = proxy.clone();
-    let content = WebViewBuilder::new()
-        .with_url(HOME_URL)
-        .with_bounds(content_bounds(initial_size.width, initial_size.height))
-        .with_on_page_load_handler(move |event, url| {
-            if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
-                let _ = load_proxy.send_event(UserEvent::UrlChanged(url));
-            }
-        })
-        .with_document_title_changed_handler(move |title| {
-            let _ = title_proxy.send_event(UserEvent::TitleChanged(title));
-        })
-        .build_as_child(&window)?;
+    let content = build_child(
+        WebViewBuilder::new()
+            .with_url(HOME_URL)
+            .with_bounds(content_bounds(initial_size.width, initial_size.height))
+            .with_on_page_load_handler(move |event, url| {
+                if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
+                    let _ = load_proxy.send_event(UserEvent::UrlChanged(url));
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_proxy.send_event(UserEvent::TitleChanged(title));
+            }),
+    )?;
 
     // Ensure the initial URL is shown immediately in the URL bar.
     let _ = toolbar.evaluate_script(&format!("window.setUrl({HOME_URL:?})"));

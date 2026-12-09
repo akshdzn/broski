@@ -1128,6 +1128,7 @@ dependencies = [
 name = "mini-browser"
 version = "0.1.0"
 dependencies = [
+ "gtk",
  "tao",
  "wry",
 ]
