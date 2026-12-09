@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 tao = "0.38.0"
 wry = "0.58.2"
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.19"

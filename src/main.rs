@@ -1,21 +1,35 @@
+mod db;
+
+use db::TabDb;
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
+    event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::WindowBuilder,
 };
-use wry::{PageLoadEvent, Rect, WebViewBuilder};
+use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
 
-const TOOLBAR_HEIGHT: f64 = 46.0;
+const TOOLBAR_HEIGHT: f64 = 82.0;
 const HOME_URL: &str = "https://example.com";
 
 enum UserEvent {
+    ToolbarReady,
     Navigate(String),
     Back,
     Forward,
     Reload,
-    UrlChanged(String),
-    TitleChanged(String),
+    NewTab,
+    SelectTab(i64),
+    CloseTab(i64),
+    UrlChanged(i64, String),
+    TitleChanged(i64, String),
+}
+
+struct TabState {
+    id: i64,
+    url: String,
+    title: String,
+    webview: Option<WebView>,
 }
 
 const TOOLBAR_HTML: &str = include_str!("../frontend/toolbar.html");
@@ -81,7 +95,159 @@ fn encode_query(input: &str) -> String {
     out
 }
 
+fn json_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn tabs_json(tabs: &[TabState]) -> String {
+    let mut out = String::from("[");
+    for (i, tab) in tabs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":{},\"url\":{},\"title\":{}}}",
+            tab.id,
+            json_string(&tab.url),
+            json_string(&tab.title),
+        ));
+    }
+    out.push(']');
+    out
+}
+
+#[cfg(target_os = "linux")]
+type ChildParent = gtk::Fixed;
+#[cfg(not(target_os = "linux"))]
+type ChildParent = tao::window::Window;
+
+#[cfg(target_os = "linux")]
+fn build_child(parent: &ChildParent, builder: WebViewBuilder<'_>) -> wry::Result<WebView> {
+    use wry::WebViewBuilderExtUnix;
+    builder.build_gtk(parent)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn build_child(parent: &ChildParent, builder: WebViewBuilder<'_>) -> wry::Result<WebView> {
+    builder.build_as_child(parent)
+}
+
+fn build_tab_webview(
+    tab_id: i64,
+    url: &str,
+    bounds: Rect,
+    proxy: &EventLoopProxy<UserEvent>,
+    parent: &ChildParent,
+) -> wry::Result<WebView> {
+    let load_proxy = proxy.clone();
+    let title_proxy = proxy.clone();
+    build_child(
+        parent,
+        WebViewBuilder::new()
+            .with_url(url)
+            .with_bounds(bounds)
+            .with_on_page_load_handler(move |event, loaded_url| {
+                if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
+                    let _ = load_proxy.send_event(UserEvent::UrlChanged(tab_id, loaded_url));
+                }
+            })
+            .with_document_title_changed_handler(move |title| {
+                let _ = title_proxy.send_event(UserEvent::TitleChanged(tab_id, title));
+            }),
+    )
+}
+
+fn sync_toolbar(toolbar: &WebView, tabs: &[TabState], active_id: i64, window: &tao::window::Window) {
+    let script = format!("window.setTabs({}, {active_id})", tabs_json(tabs));
+    let _ = toolbar.evaluate_script(&script);
+
+    if let Some(active) = tabs.iter().find(|t| t.id == active_id) {
+        let _ = toolbar.evaluate_script(&format!("window.setUrl({})", json_string(&active.url)));
+        let label = if active.title.trim().is_empty() {
+            "Mini Browser".to_string()
+        } else {
+            format!("{} - Mini Browser", active.title)
+        };
+        window.set_title(&label);
+    }
+}
+
+/// Pauses rendering on all inactive tabs via `set_visible(false)` and ensures
+/// the selected tab's WebView is created, sized, and visible.
+fn sync_tab_visibility(
+    tabs: &mut [TabState],
+    active_id: i64,
+    bounds: Rect,
+    proxy: &EventLoopProxy<UserEvent>,
+    parent: &ChildParent,
+) {
+    for tab in tabs.iter_mut() {
+        if tab.id == active_id {
+            if tab.webview.is_none() {
+                if let Ok(wv) = build_tab_webview(tab.id, &tab.url, bounds, proxy, parent) {
+                    tab.webview = Some(wv);
+                }
+            }
+            if let Some(wv) = &tab.webview {
+                let _ = wv.set_bounds(bounds);
+                let _ = wv.set_visible(true);
+            }
+        } else if let Some(wv) = &tab.webview {
+            let _ = wv.set_visible(false);
+        }
+    }
+}
+
+fn active_webview(tabs: &[TabState], active_id: i64) -> Option<&WebView> {
+    tabs.iter()
+        .find(|t| t.id == active_id)
+        .and_then(|t| t.webview.as_ref())
+}
+
 fn main() -> wry::Result<()> {
+    let mut db = TabDb::open_default().expect("failed to open tab database");
+    let mut records = db.load_tabs().expect("failed to load tabs");
+    if records.is_empty() {
+        records.push(
+            db.create_tab(HOME_URL, "", true)
+                .expect("failed to create initial tab"),
+        );
+    }
+
+    let mut active_id = records
+        .iter()
+        .find(|r| r.is_active)
+        .map(|r| r.id)
+        .unwrap_or_else(|| {
+            let first_id = records[0].id;
+            let _ = db.set_active_tab(first_id);
+            first_id
+        });
+
+    let mut tabs: Vec<TabState> = records
+        .into_iter()
+        .map(|r| TabState {
+            id: r.id,
+            url: r.url,
+            title: r.title,
+            webview: None,
+        })
+        .collect();
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -96,7 +262,7 @@ fn main() -> wry::Result<()> {
     // On Linux (especially Wayland), `build_as_child` fails with `UnsupportedWindowHandle`.
     // `gtk::Fixed` inside tao's default vbox supports child webviews on both X11 and Wayland.
     #[cfg(target_os = "linux")]
-    let fixed = {
+    let parent = {
         use gtk::prelude::*;
         use tao::platform::unix::WindowExtUnix;
         let vbox = window.default_vbox().expect("missing default gtk vbox");
@@ -105,26 +271,34 @@ fn main() -> wry::Result<()> {
         vbox.pack_start(&fixed, true, true, 0);
         fixed
     };
-
-    #[cfg(target_os = "linux")]
-    let build_child = |builder: WebViewBuilder<'_>| {
-        use wry::WebViewBuilderExtUnix;
-        builder.build_gtk(&fixed)
-    };
     #[cfg(not(target_os = "linux"))]
-    let build_child = |builder: WebViewBuilder<'_>| builder.build_as_child(&window);
+    let parent = &window;
 
     let ipc_proxy = proxy.clone();
+    let ready_proxy = proxy.clone();
     let toolbar = build_child(
+        parent,
         WebViewBuilder::new()
             .with_html(TOOLBAR_HTML)
             .with_bounds(toolbar_bounds(initial_size.width))
+            .with_on_page_load_handler(move |event, _| {
+                if matches!(event, PageLoadEvent::Finished) {
+                    let _ = ready_proxy.send_event(UserEvent::ToolbarReady);
+                }
+            })
             .with_ipc_handler(move |req| {
                 let msg = req.body();
                 let event = if let Some(target) = msg.strip_prefix("nav:") {
                     UserEvent::Navigate(target.to_string())
+                } else if let Some(id_str) = msg.strip_prefix("tab:select:") {
+                    let Ok(id) = id_str.parse::<i64>() else { return };
+                    UserEvent::SelectTab(id)
+                } else if let Some(id_str) = msg.strip_prefix("tab:close:") {
+                    let Ok(id) = id_str.parse::<i64>() else { return };
+                    UserEvent::CloseTab(id)
                 } else {
                     match msg.as_str() {
+                        "tab:new" => UserEvent::NewTab,
                         "back" => UserEvent::Back,
                         "forward" => UserEvent::Forward,
                         "reload" => UserEvent::Reload,
@@ -135,24 +309,14 @@ fn main() -> wry::Result<()> {
             }),
     )?;
 
-    let load_proxy = proxy.clone();
-    let title_proxy = proxy.clone();
-    let content = build_child(
-        WebViewBuilder::new()
-            .with_url(HOME_URL)
-            .with_bounds(content_bounds(initial_size.width, initial_size.height))
-            .with_on_page_load_handler(move |event, url| {
-                if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
-                    let _ = load_proxy.send_event(UserEvent::UrlChanged(url));
-                }
-            })
-            .with_document_title_changed_handler(move |title| {
-                let _ = title_proxy.send_event(UserEvent::TitleChanged(title));
-            }),
-    )?;
-
-    // Ensure the initial URL is shown immediately in the URL bar.
-    let _ = toolbar.evaluate_script(&format!("window.setUrl({HOME_URL:?})"));
+    sync_tab_visibility(
+        &mut tabs,
+        active_id,
+        content_bounds(initial_size.width, initial_size.height),
+        &proxy,
+        parent,
+    );
+    sync_toolbar(&toolbar, &tabs, active_id, &window);
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -168,33 +332,132 @@ fn main() -> wry::Result<()> {
             } => {
                 let logical: LogicalSize<f64> = size.to_logical(window.scale_factor());
                 let _ = toolbar.set_bounds(toolbar_bounds(logical.width));
-                let _ = content.set_bounds(content_bounds(logical.width, logical.height));
+                if let Some(wv) = active_webview(&tabs, active_id) {
+                    let _ = wv.set_bounds(content_bounds(logical.width, logical.height));
+                }
             }
             Event::UserEvent(user_event) => match user_event {
+                UserEvent::ToolbarReady => {
+                    sync_toolbar(&toolbar, &tabs, active_id, &window);
+                }
                 UserEvent::Navigate(raw) => {
                     let url = normalize_url(&raw);
-                    let _ = toolbar.evaluate_script(&format!("window.setUrl({url:?})"));
-                    let _ = content.load_url(&url);
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.id == active_id) {
+                        tab.url = url.clone();
+                        let _ = db.update_tab_url(active_id, &url);
+                        if let Some(wv) = &tab.webview {
+                            let _ = wv.load_url(&url);
+                        }
+                    }
+                    sync_toolbar(&toolbar, &tabs, active_id, &window);
                 }
                 UserEvent::Back => {
-                    let _ = content.evaluate_script("history.back()");
+                    if let Some(wv) = active_webview(&tabs, active_id) {
+                        let _ = wv.evaluate_script("history.back()");
+                    }
                 }
                 UserEvent::Forward => {
-                    let _ = content.evaluate_script("history.forward()");
+                    if let Some(wv) = active_webview(&tabs, active_id) {
+                        let _ = wv.evaluate_script("history.forward()");
+                    }
                 }
                 UserEvent::Reload => {
-                    let _ = content.evaluate_script("location.reload()");
+                    if let Some(wv) = active_webview(&tabs, active_id) {
+                        let _ = wv.evaluate_script("location.reload()");
+                    }
                 }
-                UserEvent::UrlChanged(url) => {
-                    let _ = toolbar.evaluate_script(&format!("window.setUrl({url:?})"));
+                UserEvent::NewTab => {
+                    if let Ok(rec) = db.create_tab(HOME_URL, "", true) {
+                        active_id = rec.id;
+                        tabs.push(TabState {
+                            id: rec.id,
+                            url: rec.url,
+                            title: rec.title,
+                            webview: None,
+                        });
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        #[cfg(target_os = "linux")]
+                        let tab_parent = &parent;
+                        #[cfg(not(target_os = "linux"))]
+                        let tab_parent = &window;
+                        sync_tab_visibility(
+                            &mut tabs,
+                            active_id,
+                            content_bounds(size.width, size.height),
+                            &proxy,
+                            tab_parent,
+                        );
+                        sync_toolbar(&toolbar, &tabs, active_id, &window);
+                    }
                 }
-                UserEvent::TitleChanged(title) => {
-                    let label = if title.trim().is_empty() {
-                        "Mini Browser".to_string()
-                    } else {
-                        format!("{title} - Mini Browser")
-                    };
-                    window.set_title(&label);
+                UserEvent::SelectTab(id) => {
+                    if id != active_id && tabs.iter().any(|t| t.id == id) {
+                        active_id = id;
+                        let _ = db.set_active_tab(id);
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        #[cfg(target_os = "linux")]
+                        let tab_parent = &parent;
+                        #[cfg(not(target_os = "linux"))]
+                        let tab_parent = &window;
+                        sync_tab_visibility(
+                            &mut tabs,
+                            active_id,
+                            content_bounds(size.width, size.height),
+                            &proxy,
+                            tab_parent,
+                        );
+                        sync_toolbar(&toolbar, &tabs, active_id, &window);
+                    }
+                }
+                UserEvent::CloseTab(id) => {
+                    if let Some(idx) = tabs.iter().position(|t| t.id == id) {
+                        tabs.remove(idx);
+                        let _ = db.delete_tab(id);
+                        if tabs.is_empty() {
+                            if let Ok(rec) = db.create_tab(HOME_URL, "", true) {
+                                active_id = rec.id;
+                                tabs.push(TabState {
+                                    id: rec.id,
+                                    url: rec.url,
+                                    title: rec.title,
+                                    webview: None,
+                                });
+                            }
+                        } else if active_id == id {
+                            active_id = tabs[idx.min(tabs.len() - 1)].id;
+                            let _ = db.set_active_tab(active_id);
+                        }
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        #[cfg(target_os = "linux")]
+                        let tab_parent = &parent;
+                        #[cfg(not(target_os = "linux"))]
+                        let tab_parent = &window;
+                        sync_tab_visibility(
+                            &mut tabs,
+                            active_id,
+                            content_bounds(size.width, size.height),
+                            &proxy,
+                            tab_parent,
+                        );
+                        sync_toolbar(&toolbar, &tabs, active_id, &window);
+                    }
+                }
+                UserEvent::UrlChanged(tab_id, url) => {
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.url = url.clone();
+                        let _ = db.update_tab_url(tab_id, &url);
+                    }
+                    sync_toolbar(&toolbar, &tabs, active_id, &window);
+                }
+                UserEvent::TitleChanged(tab_id, title) => {
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
+                        tab.title = title.clone();
+                        let _ = db.update_tab_title(tab_id, &title);
+                    }
+                    sync_toolbar(&toolbar, &tabs, active_id, &window);
                 }
             },
             _ => {}
@@ -204,7 +467,7 @@ fn main() -> wry::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_url;
+    use super::{json_string, normalize_url};
 
     #[test]
     fn normalizes_urls_and_queries() {
@@ -218,5 +481,10 @@ mod tests {
             normalize_url("rust wry crate"),
             "https://duckduckgo.com/?q=rust+wry+crate"
         );
+    }
+
+    #[test]
+    fn escapes_json_strings() {
+        assert_eq!(json_string("a\"b\\c'd\n"), "\"a\\\"b\\\\c'd\\n\"");
     }
 }
