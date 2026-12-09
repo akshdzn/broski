@@ -108,27 +108,30 @@ impl TabDb {
     }
 }
 
-fn default_db_path() -> PathBuf {
+pub fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     if let Ok(dir) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(dir).join("mini-browser").join("tabs.db");
+        return PathBuf::from(dir).join("mini-browser");
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
-            return PathBuf::from(dir).join("mini-browser").join("tabs.db");
+            return PathBuf::from(dir).join("mini-browser");
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
                 .join(".local")
                 .join("share")
-                .join("mini-browser")
-                .join("tabs.db");
+                .join("mini-browser");
         }
     }
 
-    PathBuf::from("tabs.db")
+    PathBuf::from(".")
+}
+
+fn default_db_path() -> PathBuf {
+    app_data_dir().join("tabs.db")
 }
 
 #[cfg(test)]

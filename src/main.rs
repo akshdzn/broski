@@ -7,7 +7,7 @@ use tao::{
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
     window::WindowBuilder,
 };
-use wry::{PageLoadEvent, Rect, WebView, WebViewBuilder};
+use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 const TOOLBAR_HEIGHT: f64 = 82.0;
 const HOME_URL: &str = "https://example.com";
@@ -152,12 +152,13 @@ fn build_tab_webview(
     bounds: Rect,
     proxy: &EventLoopProxy<UserEvent>,
     parent: &ChildParent,
+    web_context: &mut WebContext,
 ) -> wry::Result<WebView> {
     let load_proxy = proxy.clone();
     let title_proxy = proxy.clone();
     build_child(
         parent,
-        WebViewBuilder::new()
+        WebViewBuilder::new_with_web_context(web_context)
             .with_url(url)
             .with_bounds(bounds)
             .with_on_page_load_handler(move |event, loaded_url| {
@@ -167,7 +168,8 @@ fn build_tab_webview(
             })
             .with_document_title_changed_handler(move |title| {
                 let _ = title_proxy.send_event(UserEvent::TitleChanged(tab_id, title));
-            }),
+            })
+            .with_new_window_req_handler(|_, _| NewWindowResponse::Allow),
     )
 }
 
@@ -194,11 +196,14 @@ fn sync_tab_visibility(
     bounds: Rect,
     proxy: &EventLoopProxy<UserEvent>,
     parent: &ChildParent,
+    web_context: &mut WebContext,
 ) {
     for tab in tabs.iter_mut() {
         if tab.id == active_id {
             if tab.webview.is_none() {
-                if let Ok(wv) = build_tab_webview(tab.id, &tab.url, bounds, proxy, parent) {
+                if let Ok(wv) =
+                    build_tab_webview(tab.id, &tab.url, bounds, proxy, parent, web_context)
+                {
                     tab.webview = Some(wv);
                 }
             }
@@ -274,11 +279,15 @@ fn main() -> wry::Result<()> {
     #[cfg(not(target_os = "linux"))]
     let parent = &window;
 
+    let profile_dir = db::app_data_dir().join("profile");
+    let _ = std::fs::create_dir_all(&profile_dir);
+    let mut web_context = WebContext::new(Some(profile_dir));
+
     let ipc_proxy = proxy.clone();
     let ready_proxy = proxy.clone();
     let toolbar = build_child(
         parent,
-        WebViewBuilder::new()
+        WebViewBuilder::new_with_web_context(&mut web_context)
             .with_html(TOOLBAR_HTML)
             .with_bounds(toolbar_bounds(initial_size.width))
             .with_on_page_load_handler(move |event, _| {
@@ -315,6 +324,7 @@ fn main() -> wry::Result<()> {
         content_bounds(initial_size.width, initial_size.height),
         &proxy,
         parent,
+        &mut web_context,
     );
     sync_toolbar(&toolbar, &tabs, active_id, &window);
 
@@ -387,6 +397,7 @@ fn main() -> wry::Result<()> {
                             content_bounds(size.width, size.height),
                             &proxy,
                             tab_parent,
+                            &mut web_context,
                         );
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
                     }
@@ -407,6 +418,7 @@ fn main() -> wry::Result<()> {
                             content_bounds(size.width, size.height),
                             &proxy,
                             tab_parent,
+                            &mut web_context,
                         );
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
                     }
@@ -441,6 +453,7 @@ fn main() -> wry::Result<()> {
                             content_bounds(size.width, size.height),
                             &proxy,
                             tab_parent,
+                            &mut web_context,
                         );
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
                     }
