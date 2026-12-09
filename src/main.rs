@@ -180,9 +180,9 @@ fn sync_toolbar(toolbar: &WebView, tabs: &[TabState], active_id: i64, window: &t
     if let Some(active) = tabs.iter().find(|t| t.id == active_id) {
         let _ = toolbar.evaluate_script(&format!("window.setUrl({})", json_string(&active.url)));
         let label = if active.title.trim().is_empty() {
-            "Mini Browser".to_string()
+            "broski".to_string()
         } else {
-            format!("{} - Mini Browser", active.title)
+            format!("{} - broski", active.title)
         };
         window.set_title(&label);
     }
@@ -257,7 +257,7 @@ fn main() -> wry::Result<()> {
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
-        .with_title("Mini Browser")
+        .with_title("broski")
         .with_inner_size(LogicalSize::new(1200.0, 800.0))
         .build(&event_loop)
         .expect("failed to create window");

@@ -111,19 +111,19 @@ impl TabDb {
 pub fn app_data_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
     if let Ok(dir) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(dir).join("mini-browser");
+        return PathBuf::from(dir).join("broski");
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         if let Ok(dir) = std::env::var("XDG_DATA_HOME") {
-            return PathBuf::from(dir).join("mini-browser");
+            return PathBuf::from(dir).join("broski");
         }
         if let Ok(home) = std::env::var("HOME") {
             return PathBuf::from(home)
                 .join(".local")
                 .join("share")
-                .join("mini-browser");
+                .join("broski");
         }
     }
 
