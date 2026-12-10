@@ -22,7 +22,7 @@
     align-items: center;
     gap: 4px;
     height: 36px;
-    padding: 4px 10px 0 10px;
+    padding: 4px 6px 0 10px;
     background: #e5e7eb;
     border-bottom: 1px solid #d1d5db;
   }
@@ -30,7 +30,7 @@
     display: flex;
     align-items: center;
     gap: 4px;
-    flex: 1;
+    flex: 0 1 auto;
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
@@ -90,7 +90,37 @@
     font-size: 15px;
     line-height: 1;
     margin-bottom: 2px;
+    flex-shrink: 0;
   }
+  .tab-drag-spacer {
+    flex: 1;
+    min-width: 24px;
+    height: 100%;
+  }
+  .win-controls {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    margin-bottom: 2px;
+    flex-shrink: 0;
+  }
+  .win-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 26px;
+    min-width: 28px;
+    padding: 0;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: #374151;
+    font-size: 12px;
+    line-height: 1;
+  }
+  .win-btn:hover { background: #d1d5db; color: #111827; }
+  .win-btn.close:hover { background: #ef4444; color: #ffffff; }
   .bar {
     display: flex;
     align-items: center;
@@ -286,9 +316,21 @@
 </head>
 <body>
   <div class="chrome" id="chrome">
-    <div class="tab-bar">
+    <div class="tab-bar" id="tab-bar">
       <div id="tabs"></div>
       <button type="button" id="new-tab" title="New Tab">+</button>
+      <div class="tab-drag-spacer"></div>
+      <div class="win-controls">
+        <button type="button" class="win-btn" id="win-min" title="Minimize" aria-label="Minimize">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><line x1="1" y1="5" x2="9" y2="5" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button type="button" class="win-btn" id="win-max" title="Maximize" aria-label="Maximize">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><rect x="1.5" y="1.5" width="7" height="7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+        <button type="button" class="win-btn close" id="win-close" title="Close" aria-label="Close">
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><line x1="1.5" y1="1.5" x2="8.5" y2="8.5" stroke="currentColor" stroke-width="1.2"/><line x1="8.5" y1="1.5" x2="1.5" y2="8.5" stroke="currentColor" stroke-width="1.2"/></svg>
+        </button>
+      </div>
     </div>
     <form class="bar" id="nav-form">
       <button type="button" id="back" title="Back">&#8592;</button>
@@ -337,6 +379,17 @@
     document.getElementById("forward").addEventListener("click", () => window.ipc.postMessage("forward"));
     document.getElementById("reload").addEventListener("click", () => window.ipc.postMessage("reload"));
     document.getElementById("new-tab").addEventListener("click", () => window.ipc.postMessage("tab:new"));
+    document.getElementById("win-min").addEventListener("click", () => window.ipc.postMessage("win:minimize"));
+    document.getElementById("win-max").addEventListener("click", () => window.ipc.postMessage("win:maximize"));
+    document.getElementById("win-close").addEventListener("click", () => window.ipc.postMessage("win:close"));
+    document.getElementById("tab-bar").addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.target.closest("button, .tab")) return;
+      if (e.detail === 2) {
+        window.ipc.postMessage("win:maximize");
+      } else {
+        window.ipc.postMessage("win:drag");
+      }
+    });
     historyBtn.addEventListener("click", () => window.ipc.postMessage("history:toggle"));
     document.getElementById("history-close").addEventListener("click", () => window.ipc.postMessage("history:close"));
     historySearchEl.addEventListener("input", () => {

@@ -1,6 +1,6 @@
 mod db;
 
-use db::{HistoryEntry, TabDb};
+use db::{HistoryEntry, TabDb, WindowState};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
@@ -20,7 +20,7 @@ enum UserEvent {
     Back,
     Forward,
     Reload,
-    NewTab,
+    NewTab(Option<String>),
     SelectTab(i64),
     CloseTab(i64),
     CloseActiveTab,
@@ -36,6 +36,10 @@ enum UserEvent {
     HistoryOpenUrl(String),
     HistoryDelete(i64),
     HistoryClear,
+    WinDrag,
+    WinMinimize,
+    WinMaximize,
+    WinClose,
 }
 
 struct TabState {
@@ -91,7 +95,7 @@ fn parse_shared_ipc(msg: &str) -> Option<UserEvent> {
         return (1..=9).contains(&slot).then_some(UserEvent::SelectTabSlot(slot));
     }
     match msg {
-        "tab:new" => Some(UserEvent::NewTab),
+        "tab:new" => Some(UserEvent::NewTab(None)),
         "tab:close:active" => Some(UserEvent::CloseActiveTab),
         "tab:next" => Some(UserEvent::NextTab),
         "tab:prev" => Some(UserEvent::PrevTab),
@@ -305,6 +309,7 @@ fn build_tab_webview(
     let load_proxy = proxy.clone();
     let title_proxy = proxy.clone();
     let ipc_proxy = proxy.clone();
+    let new_tab_proxy = proxy.clone();
     build_child(
         parent,
         WebViewBuilder::new_with_web_context(web_context)
@@ -329,7 +334,12 @@ fn build_tab_webview(
             .with_document_title_changed_handler(move |title| {
                 let _ = title_proxy.send_event(UserEvent::TitleChanged(tab_id, title));
             })
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Allow),
+            .with_new_window_req_handler(move |req_url, _| {
+                if !req_url.trim().is_empty() {
+                    let _ = new_tab_proxy.send_event(UserEvent::NewTab(Some(req_url)));
+                }
+                NewWindowResponse::Deny
+            }),
     )
 }
 
@@ -393,6 +403,15 @@ fn sync_tab_visibility(
     }
 }
 
+fn persist_window_state(db: &TabDb, window: &tao::window::Window, normal_size: LogicalSize<f64>) {
+    let _ = db.save_window_state(&WindowState {
+        width: normal_size.width,
+        height: normal_size.height,
+        maximized: window.is_maximized(),
+        minimized: window.is_minimized(),
+    });
+}
+
 fn active_webview(tabs: &[TabState], active_id: i64) -> Option<&WebView> {
     tabs.iter()
         .find(|t| t.id == active_id)
@@ -429,14 +448,30 @@ fn main() -> wry::Result<()> {
         })
         .collect();
 
+    let saved_window = db.load_window_state().ok().flatten().unwrap_or(WindowState {
+        width: 1200.0,
+        height: 800.0,
+        maximized: false,
+        minimized: false,
+    });
+    let mut normal_size = LogicalSize::new(
+        saved_window.width.max(320.0),
+        saved_window.height.max(240.0),
+    );
+
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
     let window = WindowBuilder::new()
         .with_title("broski")
-        .with_inner_size(LogicalSize::new(1200.0, 800.0))
+        .with_decorations(false)
+        .with_inner_size(normal_size)
+        .with_maximized(saved_window.maximized)
         .build(&event_loop)
         .expect("failed to create window");
+    if saved_window.minimized {
+        window.set_minimized(true);
+    }
 
     let initial_size: LogicalSize<f64> = window.inner_size().to_logical(window.scale_factor());
 
@@ -499,6 +534,10 @@ fn main() -> wry::Result<()> {
                         match msg.as_str() {
                             "history:close" => UserEvent::CloseHistory,
                             "history:clear" => UserEvent::HistoryClear,
+                            "win:drag" => UserEvent::WinDrag,
+                            "win:minimize" => UserEvent::WinMinimize,
+                            "win:maximize" => UserEvent::WinMaximize,
+                            "win:close" => UserEvent::WinClose,
                             _ => return,
                         }
                     };
@@ -524,12 +563,23 @@ fn main() -> wry::Result<()> {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => *control_flow = ControlFlow::Exit,
+            } => {
+                persist_window_state(&db, &window, normal_size);
+                *control_flow = ControlFlow::Exit;
+            }
             Event::WindowEvent {
                 event: WindowEvent::Resized(size),
                 ..
             } => {
                 let logical: LogicalSize<f64> = size.to_logical(window.scale_factor());
+                if !window.is_maximized()
+                    && !window.is_minimized()
+                    && logical.width >= 320.0
+                    && logical.height >= 240.0
+                {
+                    normal_size = logical;
+                }
+                persist_window_state(&db, &window, normal_size);
                 let _ = toolbar.set_bounds(toolbar_bounds(logical.width, logical.height, history_open));
                 if let Some(wv) = active_webview(&tabs, active_id) {
                     let _ = wv.set_bounds(content_bounds(logical.width, logical.height, history_open));
@@ -571,8 +621,10 @@ fn main() -> wry::Result<()> {
                         let _ = wv.evaluate_script("location.reload()");
                     }
                 }
-                UserEvent::NewTab => {
-                    if let Ok(rec) = db.create_tab(HOME_URL, "", true) {
+                UserEvent::NewTab(url_opt) => {
+                    let focus_url = url_opt.is_none();
+                    let target_url = url_opt.as_deref().unwrap_or(HOME_URL);
+                    if let Ok(rec) = db.create_tab(target_url, "", true) {
                         active_id = rec.id;
                         tabs.push(TabState {
                             id: rec.id,
@@ -595,8 +647,10 @@ fn main() -> wry::Result<()> {
                             &mut web_context,
                         );
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
-                        let _ = toolbar.focus();
-                        let _ = toolbar.evaluate_script("window.focusUrl()");
+                        if focus_url {
+                            let _ = toolbar.focus();
+                            let _ = toolbar.evaluate_script("window.focusUrl()");
+                        }
                     }
                 }
                 UserEvent::SelectTab(id) => {
@@ -769,6 +823,21 @@ fn main() -> wry::Result<()> {
                         sync_history(&toolbar, &db, &history_query, history_open, size.width);
                     }
                 }
+                UserEvent::WinDrag => {
+                    let _ = window.drag_window();
+                }
+                UserEvent::WinMinimize => {
+                    window.set_minimized(true);
+                    persist_window_state(&db, &window, normal_size);
+                }
+                UserEvent::WinMaximize => {
+                    window.set_maximized(!window.is_maximized());
+                    persist_window_state(&db, &window, normal_size);
+                }
+                UserEvent::WinClose => {
+                    persist_window_state(&db, &window, normal_size);
+                    *control_flow = ControlFlow::Exit;
+                }
             },
             _ => {}
         }
@@ -846,7 +915,7 @@ mod tests {
 
     #[test]
     fn parses_shared_keybind_ipc_and_tab_navigation() {
-        assert!(matches!(parse_shared_ipc("tab:new"), Some(UserEvent::NewTab)));
+        assert!(matches!(parse_shared_ipc("tab:new"), Some(UserEvent::NewTab(None))));
         assert!(matches!(
             parse_shared_ipc("tab:close:active"),
             Some(UserEvent::CloseActiveTab)

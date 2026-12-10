@@ -18,6 +18,14 @@ pub struct HistoryEntry {
     pub last_visited_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindowState {
+    pub width: f64,
+    pub height: f64,
+    pub maximized: bool,
+    pub minimized: bool,
+}
+
 pub struct TabDb {
     conn: Connection,
 }
@@ -54,7 +62,14 @@ impl TabDb {
                 visit_count     INTEGER NOT NULL DEFAULT 1,
                 last_visited_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_history_last_visited ON history(last_visited_at DESC);",
+            CREATE INDEX IF NOT EXISTS idx_history_last_visited ON history(last_visited_at DESC);
+            CREATE TABLE IF NOT EXISTS window_state (
+                id        INTEGER PRIMARY KEY CHECK (id = 1),
+                width     REAL NOT NULL,
+                height    REAL NOT NULL,
+                maximized INTEGER NOT NULL DEFAULT 0,
+                minimized INTEGER NOT NULL DEFAULT 0
+            );",
         )?;
         Ok(Self { conn })
     }
@@ -195,6 +210,43 @@ impl TabDb {
         self.conn.execute("DELETE FROM history", [])?;
         Ok(())
     }
+
+    pub fn load_window_state(&self) -> Result<Option<WindowState>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT width, height, maximized, minimized FROM window_state WHERE id = 1",
+        )?;
+        let mut rows = stmt.query_map([], |row| {
+            Ok(WindowState {
+                width: row.get(0)?,
+                height: row.get(1)?,
+                maximized: row.get::<_, i64>(2)? != 0,
+                minimized: row.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_window_state(&self, state: &WindowState) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO window_state (id, width, height, maximized, minimized)
+             VALUES (1, ?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                 width = excluded.width,
+                 height = excluded.height,
+                 maximized = excluded.maximized,
+                 minimized = excluded.minimized",
+            params![
+                state.width,
+                state.height,
+                i64::from(state.maximized),
+                i64::from(state.minimized),
+            ],
+        )?;
+        Ok(())
+    }
 }
 
 fn escape_like(input: &str) -> String {
@@ -300,5 +352,31 @@ mod tests {
 
         db.clear_history().unwrap();
         assert!(db.search_history("", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn window_state_roundtrip() {
+        use super::WindowState;
+
+        let db = TabDb::open_in_memory().unwrap();
+        assert_eq!(db.load_window_state().unwrap(), None);
+
+        let s1 = WindowState {
+            width: 1440.0,
+            height: 900.0,
+            maximized: true,
+            minimized: false,
+        };
+        db.save_window_state(&s1).unwrap();
+        assert_eq!(db.load_window_state().unwrap(), Some(s1));
+
+        let s2 = WindowState {
+            width: 1024.0,
+            height: 768.0,
+            maximized: false,
+            minimized: true,
+        };
+        db.save_window_state(&s2).unwrap();
+        assert_eq!(db.load_window_state().unwrap(), Some(s2));
     }
 }
