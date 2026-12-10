@@ -14,7 +14,6 @@
     display: flex;
     flex-direction: column;
     height: 100%;
-    border-bottom: 1px solid #d1d5db;
   }
   .tab-bar {
     display: flex;
@@ -94,8 +93,10 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    height: 45px;
+    height: 46px;
     padding: 6px 10px;
+    border-bottom: 1px solid #d1d5db;
+    flex-shrink: 0;
   }
   button {
     height: 30px;
@@ -125,10 +126,164 @@
     border-color: #2563eb;
     box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
   }
+  #history-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #history-btn.active {
+    background: #dbeafe;
+    border-color: #2563eb;
+    color: #1d4ed8;
+  }
+  .workspace {
+    display: none;
+    flex: 1;
+    min-height: 0;
+  }
+  .chrome.history-open .workspace {
+    display: flex;
+  }
+  .content-spacer {
+    flex: 1;
+    min-width: 0;
+  }
+  .history-panel {
+    width: var(--history-width, 320px);
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+    background: #f3f4f6;
+    border-left: 1px solid #d1d5db;
+  }
+  .history-header {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 10px;
+    background: #e5e7eb;
+    border-bottom: 1px solid #d1d5db;
+  }
+  .history-title {
+    flex: 1;
+    font-size: 13px;
+    font-weight: 600;
+    color: #111827;
+  }
+  #history-clear {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+  #history-clear.confirming {
+    background: #fee2e2;
+    border-color: #ef4444;
+    color: #b91c1c;
+  }
+  #history-close {
+    height: 24px;
+    min-width: 24px;
+    padding: 0;
+    font-size: 14px;
+    line-height: 1;
+  }
+  .history-search-wrap {
+    padding: 8px 10px;
+    border-bottom: 1px solid #d1d5db;
+  }
+  #history-search {
+    width: 100%;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid #d1d5db;
+    border-radius: 6px;
+    background: #ffffff;
+    color: #111827;
+    font-size: 12px;
+    outline: none;
+  }
+  #history-search:focus {
+    border-color: #2563eb;
+    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
+  }
+  #history-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .history-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 8px;
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    background: #ffffff;
+    cursor: pointer;
+  }
+  .history-item:hover {
+    background: #f9fafb;
+    border-color: #cbd5e1;
+  }
+  .history-item-main {
+    flex: 1;
+    min-width: 0;
+  }
+  .history-item-title {
+    font-size: 12px;
+    font-weight: 500;
+    color: #111827;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .history-item-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 2px;
+    font-size: 11px;
+    color: #6b7280;
+  }
+  .history-item-url {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .history-item-time {
+    flex-shrink: 0;
+  }
+  .history-item-delete {
+    width: 20px;
+    height: 20px;
+    min-width: 20px;
+    padding: 0;
+    border: none;
+    border-radius: 4px;
+    background: transparent;
+    color: #6b7280;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .history-item-delete:hover {
+    background: #e5e7eb;
+    color: #111827;
+  }
+  .history-empty {
+    padding: 24px 12px;
+    text-align: center;
+    font-size: 12px;
+    color: #6b7280;
+  }
 </style>
 </head>
 <body>
-  <div class="chrome">
+  <div class="chrome" id="chrome">
     <div class="tab-bar">
       <div id="tabs"></div>
       <button type="button" id="new-tab" title="New Tab">+</button>
@@ -139,11 +294,37 @@
       <button type="button" id="reload" title="Reload">&#8635;</button>
       <input id="url" type="text" spellcheck="false" autocomplete="off" placeholder="Enter URL or search..." />
       <button type="submit">Go</button>
+      <button type="button" id="history-btn" title="History" aria-label="History">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"></circle>
+          <polyline points="12 7 12 12 15 14"></polyline>
+        </svg>
+      </button>
     </form>
+    <div class="workspace">
+      <div class="content-spacer"></div>
+      <aside class="history-panel" aria-label="History">
+        <div class="history-header">
+          <span class="history-title">History</span>
+          <button type="button" id="history-clear">Clear all</button>
+          <button type="button" id="history-close" title="Close History">&times;</button>
+        </div>
+        <div class="history-search-wrap">
+          <input id="history-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search history..." />
+        </div>
+        <div id="history-list"></div>
+      </aside>
+    </div>
   </div>
   <script>
+    const chromeEl = document.getElementById("chrome");
     const input = document.getElementById("url");
     const tabsEl = document.getElementById("tabs");
+    const historyBtn = document.getElementById("history-btn");
+    const historySearchEl = document.getElementById("history-search");
+    const historyListEl = document.getElementById("history-list");
+    const historyClearBtn = document.getElementById("history-clear");
+    let clearConfirmTimer = null;
 
     document.getElementById("nav-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -154,7 +335,96 @@
     document.getElementById("forward").addEventListener("click", () => window.ipc.postMessage("forward"));
     document.getElementById("reload").addEventListener("click", () => window.ipc.postMessage("reload"));
     document.getElementById("new-tab").addEventListener("click", () => window.ipc.postMessage("tab:new"));
+    historyBtn.addEventListener("click", () => window.ipc.postMessage("history:toggle"));
+    document.getElementById("history-close").addEventListener("click", () => window.ipc.postMessage("history:close"));
+    historySearchEl.addEventListener("input", () => {
+      window.ipc.postMessage("history:search:" + historySearchEl.value);
+    });
+    const resetClearBtn = () => {
+      clearTimeout(clearConfirmTimer);
+      clearConfirmTimer = null;
+      historyClearBtn.classList.remove("confirming");
+      historyClearBtn.textContent = "Clear all";
+    };
+    historyClearBtn.addEventListener("click", () => {
+      if (historyClearBtn.classList.contains("confirming")) {
+        resetClearBtn();
+        window.ipc.postMessage("history:clear");
+      } else {
+        historyClearBtn.classList.add("confirming");
+        historyClearBtn.textContent = "Confirm?";
+        clearConfirmTimer = setTimeout(resetClearBtn, 3000);
+      }
+    });
     input.addEventListener("focus", () => input.select());
+
+    const formatTime = (epochSec) => {
+      const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
+      if (diff < 60) return "Just now";
+      if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+      if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+      return new Date(epochSec * 1000).toLocaleDateString();
+    };
+
+    window.setHistoryOpen = (open, panelWidth) => {
+      chromeEl.classList.toggle("history-open", open);
+      historyBtn.classList.toggle("active", open);
+      if (panelWidth) {
+        chromeEl.style.setProperty("--history-width", panelWidth + "px");
+      }
+      if (!open) resetClearBtn();
+    };
+
+    window.setHistory = (entries) => {
+      historyListEl.replaceChildren();
+      if (!entries.length) {
+        const empty = document.createElement("div");
+        empty.className = "history-empty";
+        empty.textContent = historySearchEl.value.trim() ? "No matching history" : "No history yet";
+        historyListEl.appendChild(empty);
+        return;
+      }
+      for (const item of entries) {
+        const row = document.createElement("div");
+        row.className = "history-item";
+        row.title = item.url;
+        row.addEventListener("click", () => window.ipc.postMessage("history:open:" + item.url));
+
+        const main = document.createElement("div");
+        main.className = "history-item-main";
+
+        const title = document.createElement("div");
+        title.className = "history-item-title";
+        title.textContent = item.title || item.url;
+
+        const meta = document.createElement("div");
+        meta.className = "history-item-meta";
+
+        const urlEl = document.createElement("span");
+        urlEl.className = "history-item-url";
+        urlEl.textContent = item.url;
+
+        const timeEl = document.createElement("span");
+        timeEl.className = "history-item-time";
+        timeEl.textContent = (item.visitCount > 1 ? item.visitCount + "\u00D7 \u00B7 " : "") + formatTime(item.lastVisitedAt);
+
+        meta.append(urlEl, timeEl);
+        main.append(title, meta);
+
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "history-item-delete";
+        del.title = "Delete from history";
+        del.textContent = "\u00D7";
+        del.addEventListener("click", (e) => {
+          e.stopPropagation();
+          window.ipc.postMessage("history:delete:" + item.id);
+        });
+
+        row.append(main, del);
+        historyListEl.appendChild(row);
+      }
+    };
 
     window.setUrl = (url) => {
       if (document.activeElement !== input) input.value = url;

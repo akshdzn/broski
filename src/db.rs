@@ -9,6 +9,15 @@ pub struct TabRecord {
     pub is_active: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    pub visit_count: i64,
+    pub last_visited_at: i64,
+}
+
 pub struct TabDb {
     conn: Connection,
 }
@@ -37,7 +46,15 @@ impl TabDb {
                 title     TEXT NOT NULL DEFAULT '',
                 position  INTEGER NOT NULL,
                 is_active INTEGER NOT NULL DEFAULT 0
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS history (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                url             TEXT NOT NULL UNIQUE,
+                title           TEXT NOT NULL DEFAULT '',
+                visit_count     INTEGER NOT NULL DEFAULT 1,
+                last_visited_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_history_last_visited ON history(last_visited_at DESC);",
         )?;
         Ok(Self { conn })
     }
@@ -106,6 +123,89 @@ impl TabDb {
             .execute("DELETE FROM tabs WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO history (url, title, visit_count, last_visited_at)
+             VALUES (?1, ?2, 1, unixepoch())
+             ON CONFLICT(url) DO UPDATE SET
+                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE history.title END,
+                 visit_count = history.visit_count + 1,
+                 last_visited_at = unixepoch()",
+            params![url, title],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_history_title(&self, url: &str, title: &str) -> Result<()> {
+        if title.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE history SET title = ?1 WHERE url = ?2",
+            params![title, url],
+        )?;
+        Ok(())
+    }
+
+    pub fn search_history(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let trimmed = query.trim();
+        let limit = limit as i64;
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                visit_count: row.get(3)?,
+                last_visited_at: row.get(4)?,
+            })
+        };
+
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, visit_count, last_visited_at
+                 FROM history
+                 ORDER BY last_visited_at DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            rows.collect()
+        } else {
+            let pattern = format!("%{}%", escape_like(trimmed));
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, visit_count, last_visited_at
+                 FROM history
+                 WHERE url LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                    OR title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY last_visited_at DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit], map_row)?;
+            rows.collect()
+        }
+    }
+
+    pub fn delete_history_entry(&self, id: i64) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM history WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 pub fn app_data_dir() -> PathBuf {
@@ -165,5 +265,40 @@ mod tests {
         let tabs = db.load_tabs().unwrap();
         assert_eq!(tabs.len(), 1);
         assert_eq!(tabs[0].id, t2.id);
+    }
+
+    #[test]
+    fn history_dedup_search_delete_and_clear() {
+        let db = TabDb::open_in_memory().unwrap();
+        assert!(db.search_history("", 50).unwrap().is_empty());
+
+        db.record_visit("https://example.com", "Example").unwrap();
+        db.record_visit("https://rust-lang.org", "").unwrap();
+        db.update_history_title("https://rust-lang.org", "Rust Lang").unwrap();
+        db.record_visit("https://example.com", "").unwrap();
+        db.record_visit("https://100_percent.test/a%b", "100% Test").unwrap();
+
+        let all = db.search_history("", 50).unwrap();
+        assert_eq!(all.len(), 3);
+        let example = all.iter().find(|e| e.url == "https://example.com").unwrap();
+        assert_eq!(example.visit_count, 2);
+        assert_eq!(example.title, "Example");
+
+        let rust = all.iter().find(|e| e.url == "https://rust-lang.org").unwrap();
+        assert_eq!(rust.title, "Rust Lang");
+
+        let by_title = db.search_history("rust", 50).unwrap();
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_title[0].url, "https://rust-lang.org");
+
+        let literal_like = db.search_history("100%", 50).unwrap();
+        assert_eq!(literal_like.len(), 1);
+        assert_eq!(literal_like[0].url, "https://100_percent.test/a%b");
+
+        db.delete_history_entry(rust.id).unwrap();
+        assert_eq!(db.search_history("", 50).unwrap().len(), 2);
+
+        db.clear_history().unwrap();
+        assert!(db.search_history("", 50).unwrap().is_empty());
     }
 }

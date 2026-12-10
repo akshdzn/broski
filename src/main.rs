@@ -1,6 +1,6 @@
 mod db;
 
-use db::TabDb;
+use db::{HistoryEntry, TabDb};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
@@ -10,6 +10,8 @@ use tao::{
 use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 const TOOLBAR_HEIGHT: f64 = 82.0;
+const HISTORY_PANEL_WIDTH: f64 = 320.0;
+const HISTORY_LIMIT: usize = 200;
 const HOME_URL: &str = "https://example.com";
 
 enum UserEvent {
@@ -21,8 +23,14 @@ enum UserEvent {
     NewTab,
     SelectTab(i64),
     CloseTab(i64),
-    UrlChanged(i64, String),
+    UrlChanged(i64, String, bool),
     TitleChanged(i64, String),
+    ToggleHistory,
+    CloseHistory,
+    HistorySearch(String),
+    HistoryOpenUrl(String),
+    HistoryDelete(i64),
+    HistoryClear,
 }
 
 struct TabState {
@@ -34,18 +42,43 @@ struct TabState {
 
 const TOOLBAR_HTML: &str = include_str!("../frontend/toolbar.html");
 
-fn toolbar_bounds(width: f64) -> Rect {
+fn history_panel_width(window_width: f64) -> f64 {
+    HISTORY_PANEL_WIDTH
+        .min((window_width * 0.5).max(200.0))
+        .min(window_width.max(1.0))
+}
+
+fn toolbar_bounds(width: f64, height: f64, history_open: bool) -> Rect {
+    let h = if history_open {
+        height.max(TOOLBAR_HEIGHT)
+    } else {
+        TOOLBAR_HEIGHT
+    };
     Rect {
         position: LogicalPosition::new(0.0, 0.0).into(),
-        size: LogicalSize::new(width.max(1.0), TOOLBAR_HEIGHT).into(),
+        size: LogicalSize::new(width.max(1.0), h).into(),
     }
 }
 
-fn content_bounds(width: f64, height: f64) -> Rect {
+fn content_bounds(width: f64, height: f64, history_open: bool) -> Rect {
+    let content_width = if history_open {
+        (width - history_panel_width(width)).max(1.0)
+    } else {
+        width.max(1.0)
+    };
     Rect {
         position: LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
-        size: LogicalSize::new(width.max(1.0), (height - TOOLBAR_HEIGHT).max(1.0)).into(),
+        size: LogicalSize::new(content_width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
     }
+}
+
+fn is_recordable_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with("about:") && !lower.starts_with("data:")
 }
 
 /// Normalizes user input from the URL bar into a navigable URL.
@@ -130,6 +163,25 @@ fn tabs_json(tabs: &[TabState]) -> String {
     out
 }
 
+fn history_json(entries: &[HistoryEntry]) -> String {
+    let mut out = String::from("[");
+    for (i, entry) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&format!(
+            "{{\"id\":{},\"url\":{},\"title\":{},\"visitCount\":{},\"lastVisitedAt\":{}}}",
+            entry.id,
+            json_string(&entry.url),
+            json_string(&entry.title),
+            entry.visit_count,
+            entry.last_visited_at,
+        ));
+    }
+    out.push(']');
+    out
+}
+
 #[cfg(target_os = "linux")]
 type ChildParent = gtk::Fixed;
 #[cfg(not(target_os = "linux"))]
@@ -163,7 +215,12 @@ fn build_tab_webview(
             .with_bounds(bounds)
             .with_on_page_load_handler(move |event, loaded_url| {
                 if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
-                    let _ = load_proxy.send_event(UserEvent::UrlChanged(tab_id, loaded_url));
+                    let is_finished = matches!(event, PageLoadEvent::Finished);
+                    let _ = load_proxy.send_event(UserEvent::UrlChanged(
+                        tab_id,
+                        loaded_url,
+                        is_finished,
+                    ));
                 }
             })
             .with_document_title_changed_handler(move |title| {
@@ -185,6 +242,22 @@ fn sync_toolbar(toolbar: &WebView, tabs: &[TabState], active_id: i64, window: &t
             format!("{} - broski", active.title)
         };
         window.set_title(&label);
+    }
+}
+
+fn sync_history(
+    toolbar: &WebView,
+    db: &TabDb,
+    query: &str,
+    history_open: bool,
+    window_width: f64,
+) {
+    let panel_w = history_panel_width(window_width);
+    let _ = toolbar.evaluate_script(&format!("window.setHistoryOpen({history_open}, {panel_w})"));
+    if history_open {
+        if let Ok(entries) = db.search_history(query, HISTORY_LIMIT) {
+            let _ = toolbar.evaluate_script(&format!("window.setHistory({})", history_json(&entries)));
+        }
     }
 }
 
@@ -283,13 +356,16 @@ fn main() -> wry::Result<()> {
     let _ = std::fs::create_dir_all(&profile_dir);
     let mut web_context = WebContext::new(Some(profile_dir));
 
+    let mut history_open = false;
+    let mut history_query = String::new();
+
     let ipc_proxy = proxy.clone();
     let ready_proxy = proxy.clone();
     let toolbar = build_child(
         parent,
         WebViewBuilder::new_with_web_context(&mut web_context)
             .with_html(TOOLBAR_HTML)
-            .with_bounds(toolbar_bounds(initial_size.width))
+            .with_bounds(toolbar_bounds(initial_size.width, initial_size.height, history_open))
             .with_on_page_load_handler(move |event, _| {
                 if matches!(event, PageLoadEvent::Finished) {
                     let _ = ready_proxy.send_event(UserEvent::ToolbarReady);
@@ -305,12 +381,22 @@ fn main() -> wry::Result<()> {
                 } else if let Some(id_str) = msg.strip_prefix("tab:close:") {
                     let Ok(id) = id_str.parse::<i64>() else { return };
                     UserEvent::CloseTab(id)
+                } else if let Some(query) = msg.strip_prefix("history:search:") {
+                    UserEvent::HistorySearch(query.to_string())
+                } else if let Some(url) = msg.strip_prefix("history:open:") {
+                    UserEvent::HistoryOpenUrl(url.to_string())
+                } else if let Some(id_str) = msg.strip_prefix("history:delete:") {
+                    let Ok(id) = id_str.parse::<i64>() else { return };
+                    UserEvent::HistoryDelete(id)
                 } else {
                     match msg.as_str() {
                         "tab:new" => UserEvent::NewTab,
                         "back" => UserEvent::Back,
                         "forward" => UserEvent::Forward,
                         "reload" => UserEvent::Reload,
+                        "history:toggle" => UserEvent::ToggleHistory,
+                        "history:close" => UserEvent::CloseHistory,
+                        "history:clear" => UserEvent::HistoryClear,
                         _ => return,
                     }
                 };
@@ -321,7 +407,7 @@ fn main() -> wry::Result<()> {
     sync_tab_visibility(
         &mut tabs,
         active_id,
-        content_bounds(initial_size.width, initial_size.height),
+        content_bounds(initial_size.width, initial_size.height, history_open),
         &proxy,
         parent,
         &mut web_context,
@@ -341,14 +427,20 @@ fn main() -> wry::Result<()> {
                 ..
             } => {
                 let logical: LogicalSize<f64> = size.to_logical(window.scale_factor());
-                let _ = toolbar.set_bounds(toolbar_bounds(logical.width));
+                let _ = toolbar.set_bounds(toolbar_bounds(logical.width, logical.height, history_open));
                 if let Some(wv) = active_webview(&tabs, active_id) {
-                    let _ = wv.set_bounds(content_bounds(logical.width, logical.height));
+                    let _ = wv.set_bounds(content_bounds(logical.width, logical.height, history_open));
+                }
+                if history_open {
+                    sync_history(&toolbar, &db, &history_query, history_open, logical.width);
                 }
             }
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::ToolbarReady => {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
+                    let size: LogicalSize<f64> =
+                        window.inner_size().to_logical(window.scale_factor());
+                    sync_history(&toolbar, &db, &history_query, history_open, size.width);
                 }
                 UserEvent::Navigate(raw) => {
                     let url = normalize_url(&raw);
@@ -394,7 +486,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height),
+                            content_bounds(size.width, size.height, history_open),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -415,7 +507,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height),
+                            content_bounds(size.width, size.height, history_open),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -450,7 +542,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height),
+                            content_bounds(size.width, size.height, history_open),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -458,10 +550,18 @@ fn main() -> wry::Result<()> {
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
                     }
                 }
-                UserEvent::UrlChanged(tab_id, url) => {
+                UserEvent::UrlChanged(tab_id, url, is_finished) => {
                     if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.url = url.clone();
                         let _ = db.update_tab_url(tab_id, &url);
+                        if is_finished && is_recordable_url(&url) {
+                            let _ = db.record_visit(&url, &tab.title);
+                            if history_open {
+                                let size: LogicalSize<f64> =
+                                    window.inner_size().to_logical(window.scale_factor());
+                                sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                            }
+                        }
                     }
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
                 }
@@ -469,8 +569,64 @@ fn main() -> wry::Result<()> {
                     if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.title = title.clone();
                         let _ = db.update_tab_title(tab_id, &title);
+                        if is_recordable_url(&tab.url) {
+                            let _ = db.update_history_title(&tab.url, &title);
+                            if history_open {
+                                let size: LogicalSize<f64> =
+                                    window.inner_size().to_logical(window.scale_factor());
+                                sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                            }
+                        }
                     }
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
+                }
+                UserEvent::ToggleHistory | UserEvent::CloseHistory => {
+                    history_open = match user_event {
+                        UserEvent::ToggleHistory => !history_open,
+                        UserEvent::CloseHistory => false,
+                        _ => history_open,
+                    };
+                    let size: LogicalSize<f64> =
+                        window.inner_size().to_logical(window.scale_factor());
+                    let _ = toolbar.set_bounds(toolbar_bounds(size.width, size.height, history_open));
+                    if let Some(wv) = active_webview(&tabs, active_id) {
+                        let _ = wv.set_bounds(content_bounds(size.width, size.height, history_open));
+                    }
+                    sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                }
+                UserEvent::HistorySearch(query) => {
+                    history_query = query;
+                    if history_open {
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                    }
+                }
+                UserEvent::HistoryOpenUrl(url) => {
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.id == active_id) {
+                        tab.url = url.clone();
+                        let _ = db.update_tab_url(active_id, &url);
+                        if let Some(wv) = &tab.webview {
+                            let _ = wv.load_url(&url);
+                        }
+                    }
+                    sync_toolbar(&toolbar, &tabs, active_id, &window);
+                }
+                UserEvent::HistoryDelete(id) => {
+                    let _ = db.delete_history_entry(id);
+                    if history_open {
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                    }
+                }
+                UserEvent::HistoryClear => {
+                    let _ = db.clear_history();
+                    if history_open {
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                    }
                 }
             },
             _ => {}
@@ -480,7 +636,12 @@ fn main() -> wry::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{json_string, normalize_url};
+    use super::{
+        content_bounds, history_json, history_panel_width, is_recordable_url, json_string,
+        normalize_url, toolbar_bounds,
+    };
+    use crate::db::HistoryEntry;
+    use tao::dpi::LogicalSize;
 
     #[test]
     fn normalizes_urls_and_queries() {
@@ -499,5 +660,45 @@ mod tests {
     #[test]
     fn escapes_json_strings() {
         assert_eq!(json_string("a\"b\\c'd\n"), "\"a\\\"b\\\\c'd\\n\"");
+    }
+
+    #[test]
+    fn filters_recordable_urls() {
+        assert!(is_recordable_url("https://example.com"));
+        assert!(is_recordable_url("http://localhost:3000"));
+        assert!(!is_recordable_url(""));
+        assert!(!is_recordable_url("about:blank"));
+        assert!(!is_recordable_url("data:text/html,hi"));
+    }
+
+    #[test]
+    fn formats_history_json() {
+        let json = history_json(&[HistoryEntry {
+            id: 7,
+            url: "https://example.com".into(),
+            title: "Ex \"1\"".into(),
+            visit_count: 3,
+            last_visited_at: 1700000000,
+        }]);
+        assert_eq!(
+            json,
+            "[{\"id\":7,\"url\":\"https://example.com\",\"title\":\"Ex \\\"1\\\"\",\"visitCount\":3,\"lastVisitedAt\":1700000000}]"
+        );
+    }
+
+    #[test]
+    fn computes_layout_bounds_with_history_panel() {
+        let closed_tb = toolbar_bounds(1200.0, 800.0, false);
+        let closed_ct = content_bounds(1200.0, 800.0, false);
+        assert_eq!(closed_tb.size.to_logical::<f64>(1.0), LogicalSize::new(1200.0, 82.0));
+        assert_eq!(closed_ct.size.to_logical::<f64>(1.0), LogicalSize::new(1200.0, 718.0));
+
+        let open_tb = toolbar_bounds(1200.0, 800.0, true);
+        let open_ct = content_bounds(1200.0, 800.0, true);
+        assert_eq!(open_tb.size.to_logical::<f64>(1.0), LogicalSize::new(1200.0, 800.0));
+        assert_eq!(
+            open_ct.size.to_logical::<f64>(1.0),
+            LogicalSize::new(1200.0 - history_panel_width(1200.0), 718.0)
+        );
     }
 }
