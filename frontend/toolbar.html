@@ -14,7 +14,9 @@
     display: flex;
     flex-direction: column;
     height: 100%;
+    user-select: none;
   }
+  input { user-select: text; }
   .tab-bar {
     display: flex;
     align-items: center;
@@ -340,6 +342,12 @@
     historySearchEl.addEventListener("input", () => {
       window.ipc.postMessage("history:search:" + historySearchEl.value);
     });
+    document.querySelector(".history-panel").addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        window.ipc.postMessage("history:close");
+      }
+    });
     const resetClearBtn = () => {
       clearTimeout(clearConfirmTimer);
       clearConfirmTimer = null;
@@ -357,6 +365,20 @@
       }
     });
     input.addEventListener("focus", () => input.select());
+
+    // Keep the UI WebView behaving like native chrome rather than a web page.
+    document.addEventListener("contextmenu", (e) => {
+      if (e.target.tagName !== "INPUT") e.preventDefault();
+    });
+    window.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = (e.key || "").toLowerCase();
+      const blocked =
+        (mod && !e.shiftKey && ["p", "s", "u", "f", "g", "j", "n", "+", "-", "=", "0"].includes(key)) ||
+        (mod && e.shiftKey && ["i", "j", "c"].includes(key)) ||
+        ["F3", "F7", "F12"].includes(e.key);
+      if (blocked) e.preventDefault();
+    });
 
     const formatTime = (epochSec) => {
       const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
@@ -428,6 +450,11 @@
 
     window.setUrl = (url) => {
       if (document.activeElement !== input) input.value = url;
+    };
+
+    window.focusUrl = () => {
+      input.focus();
+      input.select();
     };
 
     window.setTabs = (tabs, activeId) => {

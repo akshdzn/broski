@@ -23,6 +23,11 @@ enum UserEvent {
     NewTab,
     SelectTab(i64),
     CloseTab(i64),
+    CloseActiveTab,
+    NextTab,
+    PrevTab,
+    SelectTabSlot(u8),
+    FocusUrl,
     UrlChanged(i64, String, bool),
     TitleChanged(i64, String),
     ToggleHistory,
@@ -41,6 +46,83 @@ struct TabState {
 }
 
 const TOOLBAR_HTML: &str = include_str!("../frontend/toolbar.html");
+
+/// Shared Chrome-like keyboard shortcut handler injected into both the UI
+/// WebView and tab WebViews so shortcuts work regardless of which WebView has focus.
+const KEYBIND_SCRIPT: &str = r#"
+(() => {
+  if (window.__broskiKeybinds) return;
+  window.__broskiKeybinds = true;
+  window.addEventListener("keydown", (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const key = (e.key || "").toLowerCase();
+    let msg = null;
+
+    if (e.ctrlKey && !e.altKey && !e.metaKey && e.key === "Tab") {
+      msg = e.shiftKey ? "tab:prev" : "tab:next";
+    } else if (mod && !e.altKey && !e.shiftKey) {
+      if (key === "t") msg = "tab:new";
+      else if (key === "w") msg = "tab:close:active";
+      else if (key === "l") msg = "focus:url";
+      else if (key === "r") msg = "reload";
+      else if (key === "h") msg = "history:toggle";
+      else if (key >= "1" && key <= "9") msg = "tab:slot:" + key;
+    } else if (e.altKey && !mod && !e.shiftKey) {
+      if (e.key === "ArrowLeft") msg = "back";
+      else if (e.key === "ArrowRight") msg = "forward";
+      else if (key === "d") msg = "focus:url";
+    } else if (!mod && !e.altKey && !e.shiftKey) {
+      if (e.key === "F5") msg = "reload";
+      else if (e.key === "F6") msg = "focus:url";
+    }
+
+    if (msg && window.ipc) {
+      e.preventDefault();
+      e.stopPropagation();
+      window.ipc.postMessage(msg);
+    }
+  }, true);
+})();
+"#;
+
+fn parse_shared_ipc(msg: &str) -> Option<UserEvent> {
+    if let Some(slot_str) = msg.strip_prefix("tab:slot:") {
+        let slot = slot_str.parse::<u8>().ok()?;
+        return (1..=9).contains(&slot).then_some(UserEvent::SelectTabSlot(slot));
+    }
+    match msg {
+        "tab:new" => Some(UserEvent::NewTab),
+        "tab:close:active" => Some(UserEvent::CloseActiveTab),
+        "tab:next" => Some(UserEvent::NextTab),
+        "tab:prev" => Some(UserEvent::PrevTab),
+        "focus:url" => Some(UserEvent::FocusUrl),
+        "back" => Some(UserEvent::Back),
+        "forward" => Some(UserEvent::Forward),
+        "reload" => Some(UserEvent::Reload),
+        "history:toggle" => Some(UserEvent::ToggleHistory),
+        _ => None,
+    }
+}
+
+fn resolve_tab_slot(tabs: &[TabState], slot: u8) -> Option<i64> {
+    if slot == 9 {
+        tabs.last().map(|t| t.id)
+    } else if (1..=8).contains(&slot) {
+        tabs.get((slot - 1) as usize).map(|t| t.id)
+    } else {
+        None
+    }
+}
+
+fn cycle_tab_id(tabs: &[TabState], active_id: i64, delta: isize) -> Option<i64> {
+    if tabs.len() < 2 {
+        return None;
+    }
+    let idx = tabs.iter().position(|t| t.id == active_id)?;
+    let len = tabs.len() as isize;
+    let next = (idx as isize + delta).rem_euclid(len) as usize;
+    Some(tabs[next].id)
+}
 
 fn history_panel_width(window_width: f64) -> f64 {
     HISTORY_PANEL_WIDTH
@@ -198,6 +280,20 @@ fn build_child(parent: &ChildParent, builder: WebViewBuilder<'_>) -> wry::Result
     builder.build_as_child(parent)
 }
 
+fn configure_chrome_webview(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+    let builder = builder
+        .with_devtools(false)
+        .with_hotkeys_zoom(false)
+        .with_back_forward_navigation_gestures(false)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny);
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_browser_accelerator_keys(false)
+    };
+    builder
+}
+
 fn build_tab_webview(
     tab_id: i64,
     url: &str,
@@ -208,11 +304,18 @@ fn build_tab_webview(
 ) -> wry::Result<WebView> {
     let load_proxy = proxy.clone();
     let title_proxy = proxy.clone();
+    let ipc_proxy = proxy.clone();
     build_child(
         parent,
         WebViewBuilder::new_with_web_context(web_context)
             .with_url(url)
             .with_bounds(bounds)
+            .with_initialization_script(KEYBIND_SCRIPT)
+            .with_ipc_handler(move |req| {
+                if let Some(event) = parse_shared_ipc(req.body()) {
+                    let _ = ipc_proxy.send_event(event);
+                }
+            })
             .with_on_page_load_handler(move |event, loaded_url| {
                 if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
                     let is_finished = matches!(event, PageLoadEvent::Finished);
@@ -363,45 +466,45 @@ fn main() -> wry::Result<()> {
     let ready_proxy = proxy.clone();
     let toolbar = build_child(
         parent,
-        WebViewBuilder::new_with_web_context(&mut web_context)
-            .with_html(TOOLBAR_HTML)
-            .with_bounds(toolbar_bounds(initial_size.width, initial_size.height, history_open))
-            .with_on_page_load_handler(move |event, _| {
-                if matches!(event, PageLoadEvent::Finished) {
-                    let _ = ready_proxy.send_event(UserEvent::ToolbarReady);
-                }
-            })
-            .with_ipc_handler(move |req| {
-                let msg = req.body();
-                let event = if let Some(target) = msg.strip_prefix("nav:") {
-                    UserEvent::Navigate(target.to_string())
-                } else if let Some(id_str) = msg.strip_prefix("tab:select:") {
-                    let Ok(id) = id_str.parse::<i64>() else { return };
-                    UserEvent::SelectTab(id)
-                } else if let Some(id_str) = msg.strip_prefix("tab:close:") {
-                    let Ok(id) = id_str.parse::<i64>() else { return };
-                    UserEvent::CloseTab(id)
-                } else if let Some(query) = msg.strip_prefix("history:search:") {
-                    UserEvent::HistorySearch(query.to_string())
-                } else if let Some(url) = msg.strip_prefix("history:open:") {
-                    UserEvent::HistoryOpenUrl(url.to_string())
-                } else if let Some(id_str) = msg.strip_prefix("history:delete:") {
-                    let Ok(id) = id_str.parse::<i64>() else { return };
-                    UserEvent::HistoryDelete(id)
-                } else {
-                    match msg.as_str() {
-                        "tab:new" => UserEvent::NewTab,
-                        "back" => UserEvent::Back,
-                        "forward" => UserEvent::Forward,
-                        "reload" => UserEvent::Reload,
-                        "history:toggle" => UserEvent::ToggleHistory,
-                        "history:close" => UserEvent::CloseHistory,
-                        "history:clear" => UserEvent::HistoryClear,
-                        _ => return,
+        configure_chrome_webview(
+            WebViewBuilder::new_with_web_context(&mut web_context)
+                .with_html(TOOLBAR_HTML)
+                .with_bounds(toolbar_bounds(initial_size.width, initial_size.height, history_open))
+                .with_initialization_script(KEYBIND_SCRIPT)
+                .with_on_page_load_handler(move |event, _| {
+                    if matches!(event, PageLoadEvent::Finished) {
+                        let _ = ready_proxy.send_event(UserEvent::ToolbarReady);
                     }
-                };
-                let _ = ipc_proxy.send_event(event);
-            }),
+                })
+                .with_ipc_handler(move |req| {
+                    let msg = req.body();
+                    let event = if let Some(ev) = parse_shared_ipc(msg) {
+                        ev
+                    } else if let Some(target) = msg.strip_prefix("nav:") {
+                        UserEvent::Navigate(target.to_string())
+                    } else if let Some(id_str) = msg.strip_prefix("tab:select:") {
+                        let Ok(id) = id_str.parse::<i64>() else { return };
+                        UserEvent::SelectTab(id)
+                    } else if let Some(id_str) = msg.strip_prefix("tab:close:") {
+                        let Ok(id) = id_str.parse::<i64>() else { return };
+                        UserEvent::CloseTab(id)
+                    } else if let Some(query) = msg.strip_prefix("history:search:") {
+                        UserEvent::HistorySearch(query.to_string())
+                    } else if let Some(url) = msg.strip_prefix("history:open:") {
+                        UserEvent::HistoryOpenUrl(url.to_string())
+                    } else if let Some(id_str) = msg.strip_prefix("history:delete:") {
+                        let Ok(id) = id_str.parse::<i64>() else { return };
+                        UserEvent::HistoryDelete(id)
+                    } else {
+                        match msg.as_str() {
+                            "history:close" => UserEvent::CloseHistory,
+                            "history:clear" => UserEvent::HistoryClear,
+                            _ => return,
+                        }
+                    };
+                    let _ = ipc_proxy.send_event(event);
+                }),
+        ),
     )?;
 
     sync_tab_visibility(
@@ -492,6 +595,8 @@ fn main() -> wry::Result<()> {
                             &mut web_context,
                         );
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
+                        let _ = toolbar.focus();
+                        let _ = toolbar.evaluate_script("window.focusUrl()");
                     }
                 }
                 UserEvent::SelectTab(id) => {
@@ -515,7 +620,43 @@ fn main() -> wry::Result<()> {
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
                     }
                 }
-                UserEvent::CloseTab(id) => {
+                UserEvent::NextTab | UserEvent::PrevTab | UserEvent::SelectTabSlot(_) => {
+                    let target_id = match user_event {
+                        UserEvent::NextTab => cycle_tab_id(&tabs, active_id, 1),
+                        UserEvent::PrevTab => cycle_tab_id(&tabs, active_id, -1),
+                        UserEvent::SelectTabSlot(slot) => resolve_tab_slot(&tabs, slot),
+                        _ => None,
+                    };
+                    if let Some(id) = target_id.filter(|&id| id != active_id) {
+                        active_id = id;
+                        let _ = db.set_active_tab(id);
+                        let size: LogicalSize<f64> =
+                            window.inner_size().to_logical(window.scale_factor());
+                        #[cfg(target_os = "linux")]
+                        let tab_parent = &parent;
+                        #[cfg(not(target_os = "linux"))]
+                        let tab_parent = &window;
+                        sync_tab_visibility(
+                            &mut tabs,
+                            active_id,
+                            content_bounds(size.width, size.height, history_open),
+                            &proxy,
+                            tab_parent,
+                            &mut web_context,
+                        );
+                        sync_toolbar(&toolbar, &tabs, active_id, &window);
+                    }
+                }
+                UserEvent::FocusUrl => {
+                    let _ = toolbar.focus();
+                    let _ = toolbar.evaluate_script("window.focusUrl()");
+                }
+                UserEvent::CloseTab(_) | UserEvent::CloseActiveTab => {
+                    let id = match user_event {
+                        UserEvent::CloseTab(id) => id,
+                        UserEvent::CloseActiveTab => active_id,
+                        _ => unreachable!(),
+                    };
                     if let Some(idx) = tabs.iter().position(|t| t.id == id) {
                         tabs.remove(idx);
                         let _ = db.delete_tab(id);
@@ -637,8 +778,9 @@ fn main() -> wry::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        content_bounds, history_json, history_panel_width, is_recordable_url, json_string,
-        normalize_url, toolbar_bounds,
+        TabState, content_bounds, cycle_tab_id, history_json, history_panel_width,
+        is_recordable_url, json_string, normalize_url, parse_shared_ipc, resolve_tab_slot,
+        toolbar_bounds, UserEvent,
     };
     use crate::db::HistoryEntry;
     use tao::dpi::LogicalSize;
@@ -700,5 +842,34 @@ mod tests {
             open_ct.size.to_logical::<f64>(1.0),
             LogicalSize::new(1200.0 - history_panel_width(1200.0), 718.0)
         );
+    }
+
+    #[test]
+    fn parses_shared_keybind_ipc_and_tab_navigation() {
+        assert!(matches!(parse_shared_ipc("tab:new"), Some(UserEvent::NewTab)));
+        assert!(matches!(
+            parse_shared_ipc("tab:close:active"),
+            Some(UserEvent::CloseActiveTab)
+        ));
+        assert!(matches!(parse_shared_ipc("tab:next"), Some(UserEvent::NextTab)));
+        assert!(matches!(parse_shared_ipc("tab:prev"), Some(UserEvent::PrevTab)));
+        assert!(matches!(parse_shared_ipc("focus:url"), Some(UserEvent::FocusUrl)));
+        assert!(matches!(
+            parse_shared_ipc("tab:slot:3"),
+            Some(UserEvent::SelectTabSlot(3))
+        ));
+        assert!(parse_shared_ipc("tab:slot:0").is_none());
+        assert!(parse_shared_ipc("nav:https://example.com").is_none());
+
+        let tabs = vec![
+            TabState { id: 10, url: "".into(), title: "".into(), webview: None },
+            TabState { id: 20, url: "".into(), title: "".into(), webview: None },
+            TabState { id: 30, url: "".into(), title: "".into(), webview: None },
+        ];
+        assert_eq!(cycle_tab_id(&tabs, 30, 1), Some(10));
+        assert_eq!(cycle_tab_id(&tabs, 10, -1), Some(30));
+        assert_eq!(resolve_tab_slot(&tabs, 2), Some(20));
+        assert_eq!(resolve_tab_slot(&tabs, 9), Some(30));
+        assert_eq!(resolve_tab_slot(&tabs, 5), None);
     }
 }
