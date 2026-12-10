@@ -1,6 +1,7 @@
 mod db;
 
 use db::{HistoryEntry, TabDb, WindowState};
+use std::time::{Duration, Instant};
 use tao::{
     dpi::{LogicalPosition, LogicalSize},
     event::{Event, WindowEvent},
@@ -146,16 +147,34 @@ fn toolbar_bounds(width: f64, height: f64, history_open: bool) -> Rect {
     }
 }
 
-fn content_bounds(width: f64, height: f64, history_open: bool) -> Rect {
-    let content_width = if history_open {
-        (width - history_panel_width(width)).max(1.0)
+struct SidebarAnim {
+    start: Instant,
+    duration: Duration,
+    from: f64,
+    to: f64,
+}
+
+fn ease_out_expo(t: f64) -> f64 {
+    if t <= 0.0 {
+        0.0
+    } else if t >= 1.0 {
+        1.0
     } else {
-        width.max(1.0)
-    };
+        1.0 - 2.0_f64.powf(-10.0 * t)
+    }
+}
+
+fn content_bounds_progress(width: f64, height: f64, progress: f64) -> Rect {
+    let panel_w = history_panel_width(width) * progress.clamp(0.0, 1.0);
+    let content_width = (width - panel_w).max(1.0);
     Rect {
         position: LogicalPosition::new(0.0, TOOLBAR_HEIGHT).into(),
         size: LogicalSize::new(content_width, (height - TOOLBAR_HEIGHT).max(1.0)).into(),
     }
+}
+
+fn content_bounds(width: f64, height: f64, history_open: bool) -> Rect {
+    content_bounds_progress(width, height, if history_open { 1.0 } else { 0.0 })
 }
 
 fn is_recordable_url(url: &str) -> bool {
@@ -495,6 +514,8 @@ fn main() -> wry::Result<()> {
     let mut web_context = WebContext::new(Some(profile_dir));
 
     let mut history_open = false;
+    let mut sidebar_progress = 0.0_f64;
+    let mut sidebar_anim: Option<SidebarAnim> = None;
     let mut history_query = String::new();
 
     let ipc_proxy = proxy.clone();
@@ -580,9 +601,14 @@ fn main() -> wry::Result<()> {
                     normal_size = logical;
                 }
                 persist_window_state(&db, &window, normal_size);
-                let _ = toolbar.set_bounds(toolbar_bounds(logical.width, logical.height, history_open));
+                let sidebar_visible = history_open || sidebar_progress > 0.0;
+                let _ = toolbar.set_bounds(toolbar_bounds(logical.width, logical.height, sidebar_visible));
                 if let Some(wv) = active_webview(&tabs, active_id) {
-                    let _ = wv.set_bounds(content_bounds(logical.width, logical.height, history_open));
+                    let _ = wv.set_bounds(content_bounds_progress(
+                        logical.width,
+                        logical.height,
+                        sidebar_progress,
+                    ));
                 }
                 if history_open {
                     sync_history(&toolbar, &db, &history_query, history_open, logical.width);
@@ -641,7 +667,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height, history_open),
+                            content_bounds_progress(size.width, size.height, sidebar_progress),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -666,7 +692,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height, history_open),
+                            content_bounds_progress(size.width, size.height, sidebar_progress),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -693,7 +719,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height, history_open),
+                            content_bounds_progress(size.width, size.height, sidebar_progress),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -737,7 +763,7 @@ fn main() -> wry::Result<()> {
                         sync_tab_visibility(
                             &mut tabs,
                             active_id,
-                            content_bounds(size.width, size.height, history_open),
+                            content_bounds_progress(size.width, size.height, sidebar_progress),
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -776,17 +802,24 @@ fn main() -> wry::Result<()> {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
                 }
                 UserEvent::ToggleHistory | UserEvent::CloseHistory => {
+                    let was_open = history_open;
                     history_open = match user_event {
                         UserEvent::ToggleHistory => !history_open,
                         UserEvent::CloseHistory => false,
                         _ => history_open,
                     };
+                    if history_open != was_open {
+                        sidebar_anim = Some(SidebarAnim {
+                            start: Instant::now(),
+                            duration: Duration::from_millis(if history_open { 200 } else { 100 }),
+                            from: sidebar_progress,
+                            to: if history_open { 1.0 } else { 0.0 },
+                        });
+                    }
                     let size: LogicalSize<f64> =
                         window.inner_size().to_logical(window.scale_factor());
-                    let _ = toolbar.set_bounds(toolbar_bounds(size.width, size.height, history_open));
-                    if let Some(wv) = active_webview(&tabs, active_id) {
-                        let _ = wv.set_bounds(content_bounds(size.width, size.height, history_open));
-                    }
+                    let sidebar_visible = history_open || sidebar_progress > 0.0;
+                    let _ = toolbar.set_bounds(toolbar_bounds(size.width, size.height, sidebar_visible));
                     sync_history(&toolbar, &db, &history_query, history_open, size.width);
                 }
                 UserEvent::HistorySearch(query) => {
@@ -839,7 +872,37 @@ fn main() -> wry::Result<()> {
                     *control_flow = ControlFlow::Exit;
                 }
             },
+            Event::MainEventsCleared => {
+                if let Some(anim) = &sidebar_anim {
+                    let raw = (anim.start.elapsed().as_secs_f64() / anim.duration.as_secs_f64())
+                        .clamp(0.0, 1.0);
+                    let eased = ease_out_expo(raw);
+                    sidebar_progress = anim.from + (anim.to - anim.from) * eased;
+                    let done = raw >= 1.0;
+                    if done {
+                        sidebar_progress = anim.to;
+                        sidebar_anim = None;
+                    }
+                    let size: LogicalSize<f64> =
+                        window.inner_size().to_logical(window.scale_factor());
+                    let sidebar_visible = history_open || sidebar_progress > 0.0;
+                    let _ = toolbar.set_bounds(toolbar_bounds(size.width, size.height, sidebar_visible));
+                    if let Some(wv) = active_webview(&tabs, active_id) {
+                        let _ = wv.set_bounds(content_bounds_progress(
+                            size.width,
+                            size.height,
+                            sidebar_progress,
+                        ));
+                    }
+                    let _ = toolbar.evaluate_script(&format!(
+                        "window.setSidebarProgress({sidebar_progress:.4})"
+                    ));
+                }
+            }
             _ => {}
+        }
+        if sidebar_anim.is_some() {
+            *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(8));
         }
     });
 }

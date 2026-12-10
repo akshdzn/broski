@@ -169,12 +169,14 @@
     color: #1d4ed8;
   }
   .workspace {
-    display: none;
+    display: flex;
     flex: 1;
     min-height: 0;
+    overflow: hidden;
+    pointer-events: none;
   }
   .chrome.history-open .workspace {
-    display: flex;
+    pointer-events: auto;
   }
   .content-spacer {
     flex: 1;
@@ -187,6 +189,9 @@
     flex-direction: column;
     background: #f3f4f6;
     border-left: 1px solid #d1d5db;
+    translate: calc((1 - var(--sidebar-progress, 0)) * 100%) 0;
+    opacity: var(--sidebar-progress, 0);
+    will-change: translate, opacity;
   }
   .history-header {
     display: flex;
@@ -345,7 +350,7 @@
         </svg>
       </button>
     </form>
-    <div class="workspace">
+    <div class="workspace" inert>
       <div class="content-spacer"></div>
       <aside class="history-panel" aria-label="History">
         <div class="history-header">
@@ -441,12 +446,17 @@
       return new Date(epochSec * 1000).toLocaleDateString();
     };
 
+    const workspaceEl = document.querySelector(".workspace");
+    window.setSidebarProgress = (progress) => {
+      chromeEl.style.setProperty("--sidebar-progress", String(progress));
+    };
     window.setHistoryOpen = (open, panelWidth) => {
-      chromeEl.classList.toggle("history-open", open);
-      historyBtn.classList.toggle("active", open);
       if (panelWidth) {
         chromeEl.style.setProperty("--history-width", panelWidth + "px");
       }
+      historyBtn.classList.toggle("active", open);
+      workspaceEl.inert = !open;
+      chromeEl.classList.toggle("history-open", open);
       if (!open) resetClearBtn();
     };
 
