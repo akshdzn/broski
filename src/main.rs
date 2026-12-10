@@ -21,7 +21,7 @@ enum UserEvent {
     PrevTab,
     SelectTabSlot(u8),
     FocusUrl,
-    UrlChanged(i64, String),
+    UrlChanged(i64, String, bool),
     TitleChanged(i64, String),
     WinDrag,
 }
@@ -30,6 +30,7 @@ struct TabState {
     id: i64,
     url: String,
     title: String,
+    focus_url_on_load: bool,
     webview: Option<WebView>,
 }
 
@@ -92,7 +93,12 @@ const INIT_SCRIPT: &str = r#"
     el.value = cur || "";
     el.placeholder = "Enter URL or search...";
     el.style.cssText = "position:fixed;top:10px;left:50%;transform:translateX(-50%);width:min(520px,80vw);padding:8px 12px;font:14px/1.2 system-ui,sans-serif;background:#111;color:#fff;border:1px solid #444;border-radius:8px;z-index:2147483647;outline:none;box-shadow:0 8px 24px rgba(0,0,0,.45)";
-    const close = () => el.remove();
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      el.remove();
+    };
     el.addEventListener("keydown", (e) => {
       if (e.key === "Enter") {
         e.preventDefault();
@@ -268,7 +274,11 @@ fn build_tab_webview(
             })
             .with_on_page_load_handler(move |event, loaded_url| {
                 if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
-                    let _ = load_proxy.send_event(UserEvent::UrlChanged(tab_id, loaded_url));
+                    let _ = load_proxy.send_event(UserEvent::UrlChanged(
+                        tab_id,
+                        loaded_url,
+                        matches!(event, PageLoadEvent::Finished),
+                    ));
                 }
             })
             .with_document_title_changed_handler(move |title| {
@@ -334,10 +344,11 @@ fn focus_url_prompt(tabs: &[TabState], active_id: i64) {
     if let Some(tab) = active_tab(tabs, active_id)
         && let Some(wv) = &tab.webview
     {
+        let initial = if tab.url == "about:blank" { "" } else { &tab.url };
         let _ = wv.focus();
         let _ = wv.evaluate_script(&format!(
             "window.__broskiFocusUrl && window.__broskiFocusUrl({})",
-            json_string(&tab.url)
+            json_string(initial)
         ));
     }
 }
@@ -349,6 +360,7 @@ fn main() -> wry::Result<()> {
         id: next_tab_id,
         url: HOME_URL.to_string(),
         title: String::new(),
+        focus_url_on_load: false,
         webview: None,
     }];
     next_tab_id += 1;
@@ -377,17 +389,19 @@ fn main() -> wry::Result<()> {
         vbox.pack_start(&fixed, true, true, 0);
         fixed
     };
-    #[cfg(not(target_os = "linux"))]
-    let parent = &window;
-
     let mut web_context = WebContext::new(None);
+
+    #[cfg(target_os = "linux")]
+    let tab_parent = &parent;
+    #[cfg(not(target_os = "linux"))]
+    let tab_parent = &window;
 
     sync_tab_visibility(
         &mut tabs,
         active_id,
         content_bounds(initial_size.width, initial_size.height),
         &proxy,
-        parent,
+        tab_parent,
         &mut web_context,
     );
     sync_window_title(&window, &tabs, active_id);
@@ -416,6 +430,7 @@ fn main() -> wry::Result<()> {
                     let url = normalize_url(&raw);
                     if let Some(tab) = tabs.iter_mut().find(|t| t.id == active_id) {
                         tab.url = url.clone();
+                        tab.focus_url_on_load = false;
                         if let Some(wv) = &tab.webview {
                             let _ = wv.load_url(&url);
                         }
@@ -438,7 +453,7 @@ fn main() -> wry::Result<()> {
                 }
                 UserEvent::NewTab(url_opt) => {
                     let focus_url = url_opt.is_none();
-                    let target_url = url_opt.unwrap_or_else(|| HOME_URL.to_string());
+                    let target_url = url_opt.unwrap_or_else(|| "about:blank".to_string());
                     let id = next_tab_id;
                     next_tab_id += 1;
                     active_id = id;
@@ -446,6 +461,7 @@ fn main() -> wry::Result<()> {
                         id,
                         url: target_url,
                         title: String::new(),
+                        focus_url_on_load: focus_url,
                         webview: None,
                     });
                     let size: LogicalSize<f64> =
@@ -463,9 +479,6 @@ fn main() -> wry::Result<()> {
                         &mut web_context,
                     );
                     sync_window_title(&window, &tabs, active_id);
-                    if focus_url {
-                        focus_url_prompt(&tabs, active_id);
-                    }
                 }
                 UserEvent::NextTab | UserEvent::PrevTab | UserEvent::SelectTabSlot(_) => {
                     let target_id = match user_event {
@@ -500,38 +513,38 @@ fn main() -> wry::Result<()> {
                     if let Some(idx) = tabs.iter().position(|t| t.id == active_id) {
                         tabs.remove(idx);
                         if tabs.is_empty() {
-                            let id = next_tab_id;
-                            next_tab_id += 1;
-                            active_id = id;
-                            tabs.push(TabState {
-                                id,
-                                url: HOME_URL.to_string(),
-                                title: String::new(),
-                                webview: None,
-                            });
+                            *control_flow = ControlFlow::Exit;
                         } else {
                             active_id = tabs[idx.min(tabs.len() - 1)].id;
+                            let size: LogicalSize<f64> =
+                                window.inner_size().to_logical(window.scale_factor());
+                            #[cfg(target_os = "linux")]
+                            let tab_parent = &parent;
+                            #[cfg(not(target_os = "linux"))]
+                            let tab_parent = &window;
+                            sync_tab_visibility(
+                                &mut tabs,
+                                active_id,
+                                content_bounds(size.width, size.height),
+                                &proxy,
+                                tab_parent,
+                                &mut web_context,
+                            );
+                            sync_window_title(&window, &tabs, active_id);
                         }
-                        let size: LogicalSize<f64> =
-                            window.inner_size().to_logical(window.scale_factor());
-                        #[cfg(target_os = "linux")]
-                        let tab_parent = &parent;
-                        #[cfg(not(target_os = "linux"))]
-                        let tab_parent = &window;
-                        sync_tab_visibility(
-                            &mut tabs,
-                            active_id,
-                            content_bounds(size.width, size.height),
-                            &proxy,
-                            tab_parent,
-                            &mut web_context,
-                        );
-                        sync_window_title(&window, &tabs, active_id);
                     }
                 }
-                UserEvent::UrlChanged(tab_id, url) => {
+                UserEvent::UrlChanged(tab_id, url, finished) => {
+                    let mut should_focus = false;
                     if let Some(tab) = tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.url = url;
+                        if finished && tab.focus_url_on_load {
+                            tab.focus_url_on_load = false;
+                            should_focus = tab_id == active_id;
+                        }
+                    }
+                    if should_focus {
+                        focus_url_prompt(&tabs, active_id);
                     }
                 }
                 UserEvent::TitleChanged(tab_id, title) => {
@@ -605,9 +618,9 @@ mod tests {
         assert!(parse_ipc("tab:slot:0").is_none());
 
         let tabs = vec![
-            TabState { id: 10, url: "".into(), title: "".into(), webview: None },
-            TabState { id: 20, url: "".into(), title: "".into(), webview: None },
-            TabState { id: 30, url: "".into(), title: "".into(), webview: None },
+            TabState { id: 10, url: "".into(), title: "".into(), focus_url_on_load: false, webview: None },
+            TabState { id: 20, url: "".into(), title: "".into(), focus_url_on_load: false, webview: None },
+            TabState { id: 30, url: "".into(), title: "".into(), focus_url_on_load: false, webview: None },
         ];
         assert_eq!(cycle_tab_id(&tabs, 30, 1), Some(10));
         assert_eq!(cycle_tab_id(&tabs, 10, -1), Some(30));
