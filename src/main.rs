@@ -500,7 +500,7 @@ fn main() -> wry::Result<()> {
     let ipc_proxy = proxy.clone();
     let ready_proxy = proxy.clone();
     let toolbar = build_child(
-        parent,
+        &parent,
         configure_chrome_webview(
             WebViewBuilder::new_with_web_context(&mut web_context)
                 .with_html(TOOLBAR_HTML)
@@ -551,7 +551,7 @@ fn main() -> wry::Result<()> {
         active_id,
         content_bounds(initial_size.width, initial_size.height, history_open),
         &proxy,
-        parent,
+        &parent,
         &mut web_context,
     );
     sync_toolbar(&toolbar, &tabs, active_id, &window);

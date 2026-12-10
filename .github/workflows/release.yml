@@ -16,11 +16,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact_name: mini-browser-linux-x86_64
-            binary_path: target/release/mini-browser
+            artifact_name: broski-linux-x86_64
+            binary_path: target/release/broski
           - os: windows-latest
-            artifact_name: mini-browser-windows-x86_64.exe
-            binary_path: target/release/mini-browser.exe
+            artifact_name: broski-windows-x86_64.exe
+            binary_path: target/release/broski.exe
 
     runs-on: ${{ matrix.os }}
 
