@@ -14,8 +14,7 @@ pub struct HistoryEntry {
     pub id: i64,
     pub url: String,
     pub title: String,
-    pub visit_count: i64,
-    pub last_visited_at: i64,
+    pub visited_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,13 +55,11 @@ impl TabDb {
                 is_active INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS history (
-                id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                url             TEXT NOT NULL UNIQUE,
-                title           TEXT NOT NULL DEFAULT '',
-                visit_count     INTEGER NOT NULL DEFAULT 1,
-                last_visited_at INTEGER NOT NULL
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                url        TEXT NOT NULL,
+                title      TEXT NOT NULL DEFAULT '',
+                visited_at INTEGER NOT NULL
             );
-            CREATE INDEX IF NOT EXISTS idx_history_last_visited ON history(last_visited_at DESC);
             CREATE TABLE IF NOT EXISTS window_state (
                 id        INTEGER PRIMARY KEY CHECK (id = 1),
                 width     REAL NOT NULL,
@@ -71,7 +68,40 @@ impl TabDb {
                 minimized INTEGER NOT NULL DEFAULT 0
             );",
         )?;
+        Self::migrate_legacy_history(&conn)?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_visited_at ON history(visited_at DESC, id DESC)",
+            [],
+        )?;
         Ok(Self { conn })
+    }
+
+    fn migrate_legacy_history(conn: &Connection) -> Result<()> {
+        let mut stmt = conn.prepare("PRAGMA table_info(history)")?;
+        let has_legacy_col = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == "last_visited_at");
+        drop(stmt);
+
+        if has_legacy_col {
+            conn.execute_batch(
+                "BEGIN;
+                CREATE TABLE history_new (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url        TEXT NOT NULL,
+                    title      TEXT NOT NULL DEFAULT '',
+                    visited_at INTEGER NOT NULL
+                );
+                INSERT INTO history_new (id, url, title, visited_at)
+                SELECT id, url, title, last_visited_at FROM history;
+                DROP TABLE history;
+                ALTER TABLE history_new RENAME TO history;
+                CREATE INDEX IF NOT EXISTS idx_history_visited_at ON history(visited_at DESC, id DESC);
+                COMMIT;",
+            )?;
+        }
+        Ok(())
     }
 
     pub fn load_tabs(&self) -> Result<Vec<TabRecord>> {
@@ -140,14 +170,45 @@ impl TabDb {
     }
 
     pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
+        const RAPID_RELOAD_SECS: i64 = 10;
+        let now: i64 = self
+            .conn
+            .query_row("SELECT unixepoch()", [], |row| row.get(0))?;
+        self.record_visit_at(url, title, now, RAPID_RELOAD_SECS)
+    }
+
+    fn record_visit_at(
+        &self,
+        url: &str,
+        title: &str,
+        visited_at: i64,
+        rapid_reload_secs: i64,
+    ) -> Result<()> {
+        let latest: Option<(i64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, url, visited_at FROM history ORDER BY visited_at DESC, id DESC LIMIT 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .ok();
+
+        if let Some((id, latest_url, latest_ts)) = latest {
+            if latest_url == url && (visited_at - latest_ts).abs() <= rapid_reload_secs {
+                self.conn.execute(
+                    "UPDATE history
+                     SET title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
+                         visited_at = ?2
+                     WHERE id = ?3",
+                    params![title, visited_at, id],
+                )?;
+                return Ok(());
+            }
+        }
+
         self.conn.execute(
-            "INSERT INTO history (url, title, visit_count, last_visited_at)
-             VALUES (?1, ?2, 1, unixepoch())
-             ON CONFLICT(url) DO UPDATE SET
-                 title = CASE WHEN excluded.title != '' THEN excluded.title ELSE history.title END,
-                 visit_count = history.visit_count + 1,
-                 last_visited_at = unixepoch()",
-            params![url, title],
+            "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+            params![url, title, visited_at],
         )?;
         Ok(())
     }
@@ -157,7 +218,14 @@ impl TabDb {
             return Ok(());
         }
         self.conn.execute(
-            "UPDATE history SET title = ?1 WHERE url = ?2",
+            "UPDATE history
+             SET title = ?1
+             WHERE id = (
+                 SELECT id FROM history
+                 WHERE url = ?2
+                 ORDER BY visited_at DESC, id DESC
+                 LIMIT 1
+             )",
             params![title, url],
         )?;
         Ok(())
@@ -171,16 +239,15 @@ impl TabDb {
                 id: row.get(0)?,
                 url: row.get(1)?,
                 title: row.get(2)?,
-                visit_count: row.get(3)?,
-                last_visited_at: row.get(4)?,
+                visited_at: row.get(3)?,
             })
         };
 
         if trimmed.is_empty() {
             let mut stmt = self.conn.prepare(
-                "SELECT id, url, title, visit_count, last_visited_at
+                "SELECT id, url, title, visited_at
                  FROM history
-                 ORDER BY last_visited_at DESC, id DESC
+                 ORDER BY visited_at DESC, id DESC
                  LIMIT ?1",
             )?;
             let rows = stmt.query_map(params![limit], map_row)?;
@@ -188,11 +255,11 @@ impl TabDb {
         } else {
             let pattern = format!("%{}%", escape_like(trimmed));
             let mut stmt = self.conn.prepare(
-                "SELECT id, url, title, visit_count, last_visited_at
+                "SELECT id, url, title, visited_at
                  FROM history
                  WHERE url LIKE ?1 ESCAPE '\\' COLLATE NOCASE
                     OR title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
-                 ORDER BY last_visited_at DESC, id DESC
+                 ORDER BY visited_at DESC, id DESC
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![pattern, limit], map_row)?;
@@ -320,24 +387,36 @@ mod tests {
     }
 
     #[test]
-    fn history_dedup_search_delete_and_clear() {
+    fn history_timeline_search_delete_and_clear() {
         let db = TabDb::open_in_memory().unwrap();
         assert!(db.search_history("", 50).unwrap().is_empty());
 
-        db.record_visit("https://example.com", "Example").unwrap();
-        db.record_visit("https://rust-lang.org", "").unwrap();
-        db.update_history_title("https://rust-lang.org", "Rust Lang").unwrap();
-        db.record_visit("https://example.com", "").unwrap();
-        db.record_visit("https://100_percent.test/a%b", "100% Test").unwrap();
+        db.record_visit_at("https://example.com", "Example", 1000, 10)
+            .unwrap();
+        // Rapid reload within 10s updates the same entry rather than duplicating.
+        db.record_visit_at("https://example.com", "Example Updated", 1005, 10)
+            .unwrap();
+        db.record_visit_at("https://rust-lang.org", "", 1020, 10)
+            .unwrap();
+        db.update_history_title("https://rust-lang.org", "Rust Lang")
+            .unwrap();
+        // Visiting example.com again later creates a separate timeline entry.
+        db.record_visit_at("https://example.com", "Example Latest", 1050, 10)
+            .unwrap();
+        db.record_visit_at("https://100_percent.test/a%b", "100% Test", 1060, 10)
+            .unwrap();
 
         let all = db.search_history("", 50).unwrap();
-        assert_eq!(all.len(), 3);
-        let example = all.iter().find(|e| e.url == "https://example.com").unwrap();
-        assert_eq!(example.visit_count, 2);
-        assert_eq!(example.title, "Example");
-
-        let rust = all.iter().find(|e| e.url == "https://rust-lang.org").unwrap();
-        assert_eq!(rust.title, "Rust Lang");
+        assert_eq!(all.len(), 4);
+        assert_eq!(all[0].url, "https://100_percent.test/a%b");
+        assert_eq!(all[1].url, "https://example.com");
+        assert_eq!(all[1].visited_at, 1050);
+        assert_eq!(all[1].title, "Example Latest");
+        assert_eq!(all[2].url, "https://rust-lang.org");
+        assert_eq!(all[2].title, "Rust Lang");
+        assert_eq!(all[3].url, "https://example.com");
+        assert_eq!(all[3].visited_at, 1005);
+        assert_eq!(all[3].title, "Example Updated");
 
         let by_title = db.search_history("rust", 50).unwrap();
         assert_eq!(by_title.len(), 1);
@@ -347,11 +426,40 @@ mod tests {
         assert_eq!(literal_like.len(), 1);
         assert_eq!(literal_like[0].url, "https://100_percent.test/a%b");
 
-        db.delete_history_entry(rust.id).unwrap();
-        assert_eq!(db.search_history("", 50).unwrap().len(), 2);
+        // Deleting only the newer example.com visit keeps the older one.
+        db.delete_history_entry(all[1].id).unwrap();
+        let after_delete = db.search_history("example.com", 50).unwrap();
+        assert_eq!(after_delete.len(), 1);
+        assert_eq!(after_delete[0].visited_at, 1005);
 
         db.clear_history().unwrap();
         assert!(db.search_history("", 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_history_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE history (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                url             TEXT NOT NULL UNIQUE,
+                title           TEXT NOT NULL DEFAULT '',
+                visit_count     INTEGER NOT NULL DEFAULT 1,
+                last_visited_at INTEGER NOT NULL
+            );
+            INSERT INTO history (url, title, visit_count, last_visited_at)
+            VALUES ('https://example.com', 'Example', 4, 1700000000);",
+        )
+        .unwrap();
+
+        let db = TabDb::init(conn).unwrap();
+        db.record_visit_at("https://example.com", "Example Again", 1700000100, 10)
+            .unwrap();
+
+        let all = db.search_history("", 50).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].visited_at, 1700000100);
+        assert_eq!(all[1].visited_at, 1700000000);
     }
 
     #[test]

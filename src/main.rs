@@ -275,12 +275,11 @@ fn history_json(entries: &[HistoryEntry]) -> String {
             out.push(',');
         }
         out.push_str(&format!(
-            "{{\"id\":{},\"url\":{},\"title\":{},\"visitCount\":{},\"lastVisitedAt\":{}}}",
+            "{{\"id\":{},\"url\":{},\"title\":{},\"visitedAt\":{}}}",
             entry.id,
             json_string(&entry.url),
             json_string(&entry.title),
-            entry.visit_count,
-            entry.last_visited_at,
+            entry.visited_at,
         ));
     }
     out.push(']');
@@ -951,12 +950,11 @@ mod tests {
             id: 7,
             url: "https://example.com".into(),
             title: "Ex \"1\"".into(),
-            visit_count: 3,
-            last_visited_at: 1700000000,
+            visited_at: 1700000000,
         }]);
         assert_eq!(
             json,
-            "[{\"id\":7,\"url\":\"https://example.com\",\"title\":\"Ex \\\"1\\\"\",\"visitCount\":3,\"lastVisitedAt\":1700000000}]"
+            "[{\"id\":7,\"url\":\"https://example.com\",\"title\":\"Ex \\\"1\\\"\",\"visitedAt\":1700000000}]"
         );
     }
 

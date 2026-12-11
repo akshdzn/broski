@@ -246,18 +246,29 @@
   #history-list {
     flex: 1;
     overflow-y: auto;
-    padding: 6px;
+    padding: 4px;
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 2px;
+  }
+  .history-date-header {
+    padding: 6px 4px 2px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: #6b7280;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .history-date-header:first-child {
+    padding-top: 2px;
   }
   .history-item {
     display: flex;
     align-items: center;
     gap: 6px;
-    padding: 7px 8px;
+    padding: 4px 8px;
     border: 1px solid #e5e7eb;
-    border-radius: 6px;
+    border-radius: 5px;
     background: #ffffff;
     cursor: pointer;
   }
@@ -272,6 +283,7 @@
   .history-item-title {
     font-size: 12px;
     font-weight: 500;
+    line-height: 1.25;
     color: #111827;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -281,8 +293,9 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    margin-top: 2px;
-    font-size: 11px;
+    margin-top: 1px;
+    font-size: 10.5px;
+    line-height: 1.2;
     color: #6b7280;
   }
   .history-item-url {
@@ -438,12 +451,34 @@
       if (blocked) e.preventDefault();
     });
 
+    const dayKey = (date) =>
+      date.getFullYear() + "-" + date.getMonth() + "-" + date.getDate();
+
+    const formatDayHeading = (epochSec) => {
+      const date = new Date(epochSec * 1000);
+      const now = new Date();
+      if (dayKey(date) === dayKey(now)) return "Today";
+      const yesterday = new Date(now);
+      yesterday.setDate(now.getDate() - 1);
+      if (dayKey(date) === dayKey(yesterday)) return "Yesterday";
+      return date.toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+        year: date.getFullYear() !== now.getFullYear() ? "numeric" : undefined,
+      });
+    };
+
     const formatTime = (epochSec) => {
-      const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
-      if (diff < 60) return "Just now";
-      if (diff < 3600) return Math.floor(diff / 60) + "m ago";
-      if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
-      return new Date(epochSec * 1000).toLocaleDateString();
+      const date = new Date(epochSec * 1000);
+      const now = new Date();
+      if (dayKey(date) === dayKey(now)) {
+        const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
+        if (diff < 60) return "Just now";
+        if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+        if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+      }
+      return date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
     };
 
     const workspaceEl = document.querySelector(".workspace");
@@ -469,7 +504,17 @@
         historyListEl.appendChild(empty);
         return;
       }
+      let currentDay = "";
       for (const item of entries) {
+        const day = dayKey(new Date(item.visitedAt * 1000));
+        if (day !== currentDay) {
+          currentDay = day;
+          const heading = document.createElement("div");
+          heading.className = "history-date-header";
+          heading.textContent = formatDayHeading(item.visitedAt);
+          historyListEl.appendChild(heading);
+        }
+
         const row = document.createElement("div");
         row.className = "history-item";
         row.title = item.url;
@@ -491,7 +536,7 @@
 
         const timeEl = document.createElement("span");
         timeEl.className = "history-item-time";
-        timeEl.textContent = (item.visitCount > 1 ? item.visitCount + "\u00D7 \u00B7 " : "") + formatTime(item.lastVisitedAt);
+        timeEl.textContent = formatTime(item.visitedAt);
 
         meta.append(urlEl, timeEl);
         main.append(title, meta);
