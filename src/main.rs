@@ -960,9 +960,17 @@ fn main() -> wry::Result<()> {
                     sync_history(&toolbar, &db, &history_query, history_open, size.width);
                 }
                 UserEvent::SetTheme(is_dark) => {
+                    let changed = dark_mode != is_dark;
                     dark_mode = is_dark;
                     let _ = db.set_setting("theme", if dark_mode { "dark" } else { "light" });
                     apply_theme(dark_mode, &toolbar, &tabs, &window);
+                    if changed {
+                        for tab in &tabs {
+                            if let Some(wv) = &tab.webview {
+                                let _ = wv.evaluate_script("location.reload()");
+                            }
+                        }
+                    }
                 }
                 UserEvent::SetSearchEngine(engine) => {
                     search_engine = normalize_search_engine(&engine).to_string();
