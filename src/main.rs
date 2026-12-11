@@ -14,6 +14,7 @@ const TOOLBAR_HEIGHT: f64 = 82.0;
 const HISTORY_PANEL_WIDTH: f64 = 320.0;
 const HISTORY_LIMIT: usize = 200;
 const HOME_URL: &str = "https://example.com";
+const DEFAULT_SEARCH_ENGINE: &str = "duckduckgo";
 
 enum UserEvent {
     ToolbarReady,
@@ -39,6 +40,8 @@ enum UserEvent {
     HistoryDelete(i64),
     HistoryClear,
     SetTheme(bool),
+    SetSearchEngine(String),
+    SetStartpage(String),
     WinDrag,
     WinMinimize,
     WinMaximize,
@@ -188,11 +191,52 @@ fn is_recordable_url(url: &str) -> bool {
     !lower.starts_with("about:") && !lower.starts_with("data:")
 }
 
-/// Normalizes user input from the URL bar into a navigable URL.
+fn normalize_search_engine(engine: &str) -> &'static str {
+    match engine {
+        "google" => "google",
+        "bing" => "bing",
+        "brave" => "brave",
+        "kagi" => "kagi",
+        "startpage" => "startpage",
+        "ecosia" => "ecosia",
+        _ => DEFAULT_SEARCH_ENGINE,
+    }
+}
+
+fn normalize_startpage(url: &str) -> &'static str {
+    match url {
+        "https://duckduckgo.com" => "https://duckduckgo.com",
+        "https://www.google.com" => "https://www.google.com",
+        "https://www.bing.com" => "https://www.bing.com",
+        "https://search.brave.com" => "https://search.brave.com",
+        "https://www.startpage.com" => "https://www.startpage.com",
+        "about:blank" => "about:blank",
+        _ => HOME_URL,
+    }
+}
+
+fn search_url(engine: &str, encoded_query: &str) -> String {
+    match normalize_search_engine(engine) {
+        "google" => format!("https://www.google.com/search?q={encoded_query}"),
+        "bing" => format!("https://www.bing.com/search?q={encoded_query}"),
+        "brave" => format!("https://search.brave.com/search?q={encoded_query}"),
+        "kagi" => format!("https://kagi.com/search?q={encoded_query}"),
+        "startpage" => format!("https://www.startpage.com/do/search?q={encoded_query}"),
+        "ecosia" => format!("https://www.ecosia.org/search?q={encoded_query}"),
+        _ => format!("https://duckduckgo.com/?q={encoded_query}"),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn normalize_url(input: &str) -> String {
+    normalize_url_with(input, DEFAULT_SEARCH_ENGINE, HOME_URL)
+}
+
+/// Normalizes user input from the URL bar into a navigable URL.
+fn normalize_url_with(input: &str, search_engine: &str, startpage: &str) -> String {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return HOME_URL.to_string();
+        return normalize_startpage(startpage).to_string();
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -218,7 +262,7 @@ fn normalize_url(input: &str) -> String {
         }
     }
 
-    format!("https://duckduckgo.com/?q={}", encode_query(trimmed))
+    search_url(search_engine, &encode_query(trimmed))
 }
 
 fn encode_query(input: &str) -> String {
@@ -485,10 +529,22 @@ fn active_webview(tabs: &[TabState], active_id: i64) -> Option<&WebView> {
 
 fn main() -> wry::Result<()> {
     let mut db = TabDb::open_default().expect("failed to open tab database");
+    let mut search_engine = db
+        .get_setting("search_engine")
+        .ok()
+        .flatten()
+        .map(|v| normalize_search_engine(&v).to_string())
+        .unwrap_or_else(|| DEFAULT_SEARCH_ENGINE.to_string());
+    let mut startpage = db
+        .get_setting("startpage")
+        .ok()
+        .flatten()
+        .map(|v| normalize_startpage(&v).to_string())
+        .unwrap_or_else(|| HOME_URL.to_string());
     let mut records = db.load_tabs().expect("failed to load tabs");
     if records.is_empty() {
         records.push(
-            db.create_tab(HOME_URL, "", true)
+            db.create_tab(&startpage, "", true)
                 .expect("failed to create initial tab"),
         );
     }
@@ -607,6 +663,10 @@ fn main() -> wry::Result<()> {
                     } else if let Some(id_str) = msg.strip_prefix("history:delete:") {
                         let Ok(id) = id_str.parse::<i64>() else { return };
                         UserEvent::HistoryDelete(id)
+                    } else if let Some(engine) = msg.strip_prefix("setting:search_engine:") {
+                        UserEvent::SetSearchEngine(engine.to_string())
+                    } else if let Some(sp) = msg.strip_prefix("setting:startpage:") {
+                        UserEvent::SetStartpage(sp.to_string())
                     } else {
                         match msg.as_str() {
                             "sidebar:toggle" => UserEvent::ToggleSidebar,
@@ -679,12 +739,17 @@ fn main() -> wry::Result<()> {
                 UserEvent::ToolbarReady => {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
                     apply_theme(dark_mode, &toolbar, &tabs, &window);
+                    let _ = toolbar.evaluate_script(&format!(
+                        "window.setPrefs({},{})",
+                        json_string(&search_engine),
+                        json_string(&startpage),
+                    ));
                     let size: LogicalSize<f64> =
                         window.inner_size().to_logical(window.scale_factor());
                     sync_history(&toolbar, &db, &history_query, history_open, size.width);
                 }
                 UserEvent::Navigate(raw) => {
-                    let url = normalize_url(&raw);
+                    let url = normalize_url_with(&raw, &search_engine, &startpage);
                     if let Some(tab) = tabs.iter_mut().find(|t| t.id == active_id) {
                         tab.url = url.clone();
                         let _ = db.update_tab_url(active_id, &url);
@@ -711,7 +776,7 @@ fn main() -> wry::Result<()> {
                 }
                 UserEvent::NewTab(url_opt) => {
                     let focus_url = url_opt.is_none();
-                    let target_url = url_opt.as_deref().unwrap_or(HOME_URL);
+                    let target_url = url_opt.as_deref().unwrap_or(&startpage);
                     if let Ok(rec) = db.create_tab(target_url, "", true) {
                         active_id = rec.id;
                         tabs.push(TabState {
@@ -806,7 +871,7 @@ fn main() -> wry::Result<()> {
                         tabs.remove(idx);
                         let _ = db.delete_tab(id);
                         if tabs.is_empty() {
-                            if let Ok(rec) = db.create_tab(HOME_URL, "", true) {
+                            if let Ok(rec) = db.create_tab(&startpage, "", true) {
                                 active_id = rec.id;
                                 tabs.push(TabState {
                                     id: rec.id,
@@ -896,6 +961,14 @@ fn main() -> wry::Result<()> {
                     dark_mode = is_dark;
                     let _ = db.set_setting("theme", if dark_mode { "dark" } else { "light" });
                     apply_theme(dark_mode, &toolbar, &tabs, &window);
+                }
+                UserEvent::SetSearchEngine(engine) => {
+                    search_engine = normalize_search_engine(&engine).to_string();
+                    let _ = db.set_setting("search_engine", &search_engine);
+                }
+                UserEvent::SetStartpage(sp) => {
+                    startpage = normalize_startpage(&sp).to_string();
+                    let _ = db.set_setting("startpage", &startpage);
                 }
                 UserEvent::HistorySearch(query) => {
                     history_query = query;
@@ -1003,6 +1076,14 @@ mod tests {
         assert_eq!(
             normalize_url("rust wry crate"),
             "https://duckduckgo.com/?q=rust+wry+crate"
+        );
+        assert_eq!(
+            super::normalize_url_with("rust wry crate", "google", "about:blank"),
+            "https://www.google.com/search?q=rust+wry+crate"
+        );
+        assert_eq!(
+            super::normalize_url_with("", "google", "about:blank"),
+            "about:blank"
         );
     }
 

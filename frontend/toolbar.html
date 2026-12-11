@@ -453,6 +453,22 @@
   .theme-switch[aria-checked="true"]::after {
     transform: translateX(16px);
   }
+  .setting-select {
+    width: 132px;
+    flex-shrink: 0;
+    height: 28px;
+    padding: 0 6px;
+    border: none;
+    border-radius: 5px;
+    background: var(--bg-app);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+    cursor: pointer;
+  }
+  .setting-select:focus {
+    box-shadow: 0 0 0 2px var(--accent-ring);
+  }
   .sidebar-tabs {
     display: flex;
     gap: 4px;
@@ -538,6 +554,36 @@
               </div>
               <button type="button" class="theme-switch" id="theme-toggle" role="switch" aria-checked="false" aria-label="Toggle dark mode"></button>
             </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Search engine</div>
+                <div class="setting-desc">Used for address bar queries</div>
+              </div>
+              <select class="setting-select" id="search-engine-select" aria-label="Search engine">
+                <option value="duckduckgo">DuckDuckGo</option>
+                <option value="google">Google</option>
+                <option value="bing">Bing</option>
+                <option value="brave">Brave Search</option>
+                <option value="kagi">Kagi</option>
+                <option value="startpage">Startpage</option>
+                <option value="ecosia">Ecosia</option>
+              </select>
+            </div>
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Startpage</div>
+                <div class="setting-desc">Opened in new and empty tabs</div>
+              </div>
+              <select class="setting-select" id="startpage-select" aria-label="Startpage">
+                <option value="https://example.com">Example</option>
+                <option value="https://duckduckgo.com">DuckDuckGo</option>
+                <option value="https://www.google.com">Google</option>
+                <option value="https://www.bing.com">Bing</option>
+                <option value="https://search.brave.com">Brave Search</option>
+                <option value="https://www.startpage.com">Startpage</option>
+                <option value="about:blank">Blank Page</option>
+              </select>
+            </div>
           </div>
         </div>
         <div class="sidebar-tabs" role="tablist">
@@ -556,6 +602,8 @@
     const historyListEl = document.getElementById("history-list");
     const historyClearBtn = document.getElementById("history-clear");
     const themeToggleBtn = document.getElementById("theme-toggle");
+    const searchEngineSelect = document.getElementById("search-engine-select");
+    const startpageSelect = document.getElementById("startpage-select");
     const sidebarTabBtns = document.querySelectorAll(".sidebar-tab-btn");
     const sidebarViews = {
       history: document.getElementById("sidebar-view-history"),
@@ -593,6 +641,12 @@
     themeToggleBtn.addEventListener("click", () => {
       const nextDark = document.documentElement.dataset.theme !== "dark";
       window.ipc.postMessage(nextDark ? "theme:dark" : "theme:light");
+    });
+    searchEngineSelect.addEventListener("change", () => {
+      window.ipc.postMessage("setting:search_engine:" + searchEngineSelect.value);
+    });
+    startpageSelect.addEventListener("change", () => {
+      window.ipc.postMessage("setting:startpage:" + startpageSelect.value);
     });
     historySearchEl.addEventListener("input", () => {
       window.ipc.postMessage("history:search:" + historySearchEl.value);
@@ -684,6 +738,10 @@
       const isDark = theme === "dark";
       document.documentElement.dataset.theme = isDark ? "dark" : "light";
       themeToggleBtn.setAttribute("aria-checked", String(isDark));
+    };
+    window.setPrefs = (searchEngine, startpage) => {
+      if (searchEngine) searchEngineSelect.value = searchEngine;
+      if (startpage) startpageSelect.value = startpage;
     };
     window.setHistoryOpen = (open, panelWidth) => {
       if (panelWidth) {
