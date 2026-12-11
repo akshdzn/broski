@@ -3,11 +3,60 @@
 <head>
 <meta charset="utf-8">
 <style>
+  :root {
+    --bg-app: #f3f4f6;
+    --bg-bar: #e5e7eb;
+    --bg-tab: #d1d5db;
+    --bg-surface: #ffffff;
+    --bg-hover: #f9fafb;
+    --bg-btn-hover: #e5e7eb;
+    --bg-btn-active: #d1d5db;
+    --border: #d1d5db;
+    --border-subtle: #e5e7eb;
+    --border-hover: #cbd5e1;
+    --text-primary: #111827;
+    --text-secondary: #374151;
+    --text-muted: #6b7280;
+    --accent: #2563eb;
+    --accent-soft: #dbeafe;
+    --accent-text: #1d4ed8;
+    --accent-ring: rgba(37, 99, 235, 0.2);
+    --danger-bg: #fee2e2;
+    --danger-border: #ef4444;
+    --danger-text: #b91c1c;
+    --switch-bg: #cbd5e1;
+    --switch-knob: #ffffff;
+  }
+  :root[data-theme="dark"] {
+    --bg-app: #18181b;
+    --bg-bar: #111215;
+    --bg-tab: #27272a;
+    --bg-surface: #222226;
+    --bg-hover: #2c2c32;
+    --bg-btn-hover: #27272a;
+    --bg-btn-active: #3f3f46;
+    --border: #3f3f46;
+    --border-subtle: #2e2e34;
+    --border-hover: #52525b;
+    --text-primary: #f4f4f5;
+    --text-secondary: #d4d4d8;
+    --text-muted: #a1a1aa;
+    --accent: #3b82f6;
+    --accent-soft: rgba(59, 130, 246, 0.2);
+    --accent-text: #60a5fa;
+    --accent-ring: rgba(59, 130, 246, 0.3);
+    --danger-bg: rgba(239, 68, 68, 0.2);
+    --danger-border: #ef4444;
+    --danger-text: #fca5a5;
+    --switch-bg: #3f3f46;
+    --switch-knob: #f4f4f5;
+  }
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
     height: 100%;
     overflow: hidden;
-    background: #f3f4f6;
+    background: var(--bg-app);
+    color: var(--text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   .chrome {
@@ -23,8 +72,7 @@
     gap: 4px;
     height: 36px;
     padding: 4px 6px 0 10px;
-    background: #e5e7eb;
-    border-bottom: 1px solid #d1d5db;
+    background: var(--bg-bar);
   }
   #tabs {
     display: flex;
@@ -44,20 +92,18 @@
     min-width: 90px;
     max-width: 200px;
     padding: 0 8px 0 10px;
-    border: 1px solid transparent;
+    border: none;
     border-radius: 6px 6px 0 0;
-    background: #d1d5db;
-    color: #374151;
+    background: var(--bg-tab);
+    color: var(--text-secondary);
     font-size: 12px;
     cursor: pointer;
     user-select: none;
   }
-  .tab:hover { background: #e5e7eb; }
+  .tab:hover { background: var(--bg-btn-hover); }
   .tab.active {
-    background: #f3f4f6;
-    color: #111827;
-    border-color: #d1d5db;
-    border-bottom-color: #f3f4f6;
+    background: var(--bg-app);
+    color: var(--text-primary);
     font-weight: 500;
   }
   .tab-label {
@@ -78,11 +124,11 @@
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: #6b7280;
+    color: var(--text-muted);
     font-size: 13px;
     line-height: 1;
   }
-  .tab-close:hover { background: #cbd5e1; color: #111827; }
+  .tab-close:hover { background: var(--border-hover); color: var(--text-primary); }
   #new-tab {
     height: 26px;
     min-width: 26px;
@@ -115,11 +161,11 @@
     border: none;
     border-radius: 5px;
     background: transparent;
-    color: #374151;
+    color: var(--text-secondary);
     font-size: 12px;
     line-height: 1;
   }
-  .win-btn:hover { background: #d1d5db; color: #111827; }
+  .win-btn:hover { background: var(--bg-btn-active); color: var(--text-primary); }
   .win-btn.close:hover { background: #ef4444; color: #ffffff; }
   .bar {
     display: flex;
@@ -127,46 +173,43 @@
     gap: 6px;
     height: 46px;
     padding: 6px 10px;
-    border-bottom: 1px solid #d1d5db;
     flex-shrink: 0;
   }
   button {
     height: 30px;
     min-width: 30px;
     padding: 0 8px;
-    border: 1px solid #d1d5db;
+    border: none;
     border-radius: 6px;
-    background: #ffffff;
-    color: #111827;
+    background: var(--bg-surface);
+    color: var(--text-primary);
     font-size: 14px;
     cursor: pointer;
   }
-  button:hover { background: #e5e7eb; }
-  button:active { background: #d1d5db; }
+  button:hover { background: var(--bg-btn-hover); }
+  button:active { background: var(--bg-btn-active); }
   #url {
     flex: 1;
     height: 30px;
     padding: 0 10px;
-    border: 1px solid #d1d5db;
+    border: none;
     border-radius: 6px;
-    background: #ffffff;
-    color: #111827;
+    background: var(--bg-surface);
+    color: var(--text-primary);
     font-size: 13px;
     outline: none;
   }
   #url:focus {
-    border-color: #2563eb;
-    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
+    box-shadow: 0 0 0 2px var(--accent-ring);
   }
-  #history-btn {
+  #sidebar-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
   }
-  #history-btn.active {
-    background: #dbeafe;
-    border-color: #2563eb;
-    color: #1d4ed8;
+  #sidebar-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
   }
   .workspace {
     display: flex;
@@ -187,25 +230,32 @@
     flex-shrink: 0;
     display: flex;
     flex-direction: column;
-    background: #f3f4f6;
-    border-left: 1px solid #d1d5db;
+    background: var(--bg-app);
     translate: calc((1 - var(--sidebar-progress, 0)) * 100%) 0;
     opacity: var(--sidebar-progress, 0);
     will-change: translate, opacity;
+  }
+  .sidebar-view {
+    flex: 1;
+    min-height: 0;
+    display: none;
+    flex-direction: column;
+  }
+  .sidebar-view.active {
+    display: flex;
   }
   .history-header {
     display: flex;
     align-items: center;
     gap: 6px;
     padding: 8px 10px;
-    background: #e5e7eb;
-    border-bottom: 1px solid #d1d5db;
+    background: var(--bg-bar);
   }
   .history-title {
     flex: 1;
     font-size: 13px;
     font-weight: 600;
-    color: #111827;
+    color: var(--text-primary);
   }
   #history-clear {
     height: 24px;
@@ -213,11 +263,10 @@
     font-size: 12px;
   }
   #history-clear.confirming {
-    background: #fee2e2;
-    border-color: #ef4444;
-    color: #b91c1c;
+    background: var(--danger-bg);
+    color: var(--danger-text);
   }
-  #history-close {
+  .sidebar-close {
     height: 24px;
     min-width: 24px;
     padding: 0;
@@ -226,22 +275,20 @@
   }
   .history-search-wrap {
     padding: 8px 10px;
-    border-bottom: 1px solid #d1d5db;
   }
   #history-search {
     width: 100%;
     height: 28px;
     padding: 0 8px;
-    border: 1px solid #d1d5db;
+    border: none;
     border-radius: 6px;
-    background: #ffffff;
-    color: #111827;
+    background: var(--bg-surface);
+    color: var(--text-primary);
     font-size: 12px;
     outline: none;
   }
   #history-search:focus {
-    border-color: #2563eb;
-    box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.2);
+    box-shadow: 0 0 0 2px var(--accent-ring);
   }
   #history-list {
     flex: 1;
@@ -251,11 +298,28 @@
     flex-direction: column;
     gap: 2px;
   }
+  #history-list::-webkit-scrollbar,
+  .settings-body::-webkit-scrollbar {
+    width: 6px;
+  }
+  #history-list::-webkit-scrollbar-track,
+  .settings-body::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  #history-list::-webkit-scrollbar-thumb,
+  .settings-body::-webkit-scrollbar-thumb {
+    background: var(--border-hover);
+    border-radius: 999px;
+  }
+  #history-list::-webkit-scrollbar-thumb:hover,
+  .settings-body::-webkit-scrollbar-thumb:hover {
+    background: var(--text-muted);
+  }
   .history-date-header {
     padding: 6px 4px 2px;
     font-size: 10.5px;
     font-weight: 600;
-    color: #6b7280;
+    color: var(--text-muted);
     text-transform: uppercase;
     letter-spacing: 0.03em;
   }
@@ -267,14 +331,13 @@
     align-items: center;
     gap: 6px;
     padding: 4px 8px;
-    border: 1px solid #e5e7eb;
+    border: none;
     border-radius: 5px;
-    background: #ffffff;
+    background: var(--bg-surface);
     cursor: pointer;
   }
   .history-item:hover {
-    background: #f9fafb;
-    border-color: #cbd5e1;
+    background: var(--bg-hover);
   }
   .history-item-main {
     flex: 1;
@@ -284,7 +347,7 @@
     font-size: 12px;
     font-weight: 500;
     line-height: 1.25;
-    color: #111827;
+    color: var(--text-primary);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -296,7 +359,7 @@
     margin-top: 1px;
     font-size: 10.5px;
     line-height: 1.2;
-    color: #6b7280;
+    color: var(--text-muted);
   }
   .history-item-url {
     flex: 1;
@@ -316,19 +379,104 @@
     border: none;
     border-radius: 4px;
     background: transparent;
-    color: #6b7280;
+    color: var(--text-muted);
     font-size: 13px;
     line-height: 1;
   }
   .history-item-delete:hover {
-    background: #e5e7eb;
-    color: #111827;
+    background: var(--bg-btn-hover);
+    color: var(--text-primary);
   }
   .history-empty {
     padding: 24px 12px;
     text-align: center;
     font-size: 12px;
-    color: #6b7280;
+    color: var(--text-muted);
+  }
+  .settings-body {
+    flex: 1;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-y: auto;
+  }
+  .setting-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border: none;
+    border-radius: 6px;
+    background: var(--bg-surface);
+  }
+  .setting-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+  .setting-desc {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+  .theme-switch {
+    position: relative;
+    width: 38px;
+    height: 22px;
+    min-width: 38px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: var(--switch-bg);
+    transition: background 150ms ease;
+  }
+  .theme-switch:hover {
+    background: var(--switch-bg);
+    opacity: 0.92;
+  }
+  .theme-switch[aria-checked="true"] {
+    background: var(--accent);
+  }
+  .theme-switch::after {
+    content: "";
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--switch-knob);
+    transition: transform 150ms ease;
+  }
+  .theme-switch[aria-checked="true"]::after {
+    transform: translateX(16px);
+  }
+  .sidebar-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 6px;
+    background: var(--bg-bar);
+    flex-shrink: 0;
+  }
+  .sidebar-tab-btn {
+    flex: 1;
+    height: 28px;
+    font-size: 12px;
+    font-weight: 500;
+    border: none;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-muted);
+  }
+  .sidebar-tab-btn:hover {
+    background: var(--bg-btn-hover);
+    color: var(--text-primary);
+  }
+  .sidebar-tab-btn.active {
+    background: var(--bg-surface);
+    color: var(--text-primary);
   }
 </style>
 </head>
@@ -356,25 +504,46 @@
       <button type="button" id="reload" title="Reload">&#8635;</button>
       <input id="url" type="text" spellcheck="false" autocomplete="off" placeholder="Enter URL or search..." />
       <button type="submit">Go</button>
-      <button type="button" id="history-btn" title="History" aria-label="History">
+      <button type="button" id="sidebar-btn" title="Sidebar" aria-label="Sidebar">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="9"></circle>
-          <polyline points="12 7 12 12 15 14"></polyline>
+          <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+          <line x1="15" y1="3" x2="15" y2="21"></line>
         </svg>
       </button>
     </form>
     <div class="workspace" inert>
       <div class="content-spacer"></div>
-      <aside class="history-panel" aria-label="History">
-        <div class="history-header">
-          <span class="history-title">History</span>
-          <button type="button" id="history-clear">Clear all</button>
-          <button type="button" id="history-close" title="Close History">&times;</button>
+      <aside class="history-panel" aria-label="Sidebar">
+        <div class="sidebar-view active" id="sidebar-view-history">
+          <div class="history-header">
+            <span class="history-title">History</span>
+            <button type="button" id="history-clear">Clear all</button>
+            <button type="button" class="sidebar-close" title="Close Sidebar">&times;</button>
+          </div>
+          <div class="history-search-wrap">
+            <input id="history-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search history..." />
+          </div>
+          <div id="history-list"></div>
         </div>
-        <div class="history-search-wrap">
-          <input id="history-search" type="search" spellcheck="false" autocomplete="off" placeholder="Search history..." />
+        <div class="sidebar-view" id="sidebar-view-settings">
+          <div class="history-header">
+            <span class="history-title">Settings</span>
+            <button type="button" class="sidebar-close" title="Close Sidebar">&times;</button>
+          </div>
+          <div class="settings-body">
+            <div class="setting-row">
+              <div>
+                <div class="setting-label">Dark mode</div>
+                <div class="setting-desc">Applies to browser UI and web pages</div>
+              </div>
+              <button type="button" class="theme-switch" id="theme-toggle" role="switch" aria-checked="false" aria-label="Toggle dark mode"></button>
+            </div>
+          </div>
         </div>
-        <div id="history-list"></div>
+        <div class="sidebar-tabs" role="tablist">
+          <button type="button" class="sidebar-tab-btn active" data-sidebar-tab="history" role="tab" aria-selected="true">History</button>
+          <button type="button" class="sidebar-tab-btn" data-sidebar-tab="settings" role="tab" aria-selected="false">Settings</button>
+        </div>
       </aside>
     </div>
   </div>
@@ -382,10 +551,16 @@
     const chromeEl = document.getElementById("chrome");
     const input = document.getElementById("url");
     const tabsEl = document.getElementById("tabs");
-    const historyBtn = document.getElementById("history-btn");
+    const sidebarBtn = document.getElementById("sidebar-btn");
     const historySearchEl = document.getElementById("history-search");
     const historyListEl = document.getElementById("history-list");
     const historyClearBtn = document.getElementById("history-clear");
+    const themeToggleBtn = document.getElementById("theme-toggle");
+    const sidebarTabBtns = document.querySelectorAll(".sidebar-tab-btn");
+    const sidebarViews = {
+      history: document.getElementById("sidebar-view-history"),
+      settings: document.getElementById("sidebar-view-settings"),
+    };
     let clearConfirmTimer = null;
 
     document.getElementById("nav-form").addEventListener("submit", (e) => {
@@ -408,8 +583,17 @@
         window.ipc.postMessage("win:drag");
       }
     });
-    historyBtn.addEventListener("click", () => window.ipc.postMessage("history:toggle"));
-    document.getElementById("history-close").addEventListener("click", () => window.ipc.postMessage("history:close"));
+    sidebarBtn.addEventListener("click", () => window.ipc.postMessage("sidebar:toggle"));
+    document.querySelectorAll(".sidebar-close").forEach((btn) =>
+      btn.addEventListener("click", () => window.ipc.postMessage("history:close"))
+    );
+    sidebarTabBtns.forEach((btn) =>
+      btn.addEventListener("click", () => window.setSidebarTab(btn.dataset.sidebarTab))
+    );
+    themeToggleBtn.addEventListener("click", () => {
+      const nextDark = document.documentElement.dataset.theme !== "dark";
+      window.ipc.postMessage(nextDark ? "theme:dark" : "theme:light");
+    });
     historySearchEl.addEventListener("input", () => {
       window.ipc.postMessage("history:search:" + historySearchEl.value);
     });
@@ -485,11 +669,27 @@
     window.setSidebarProgress = (progress) => {
       chromeEl.style.setProperty("--sidebar-progress", String(progress));
     };
+    window.setSidebarTab = (tab) => {
+      const active = tab === "settings" ? "settings" : "history";
+      Object.entries(sidebarViews).forEach(([key, el]) => {
+        el.classList.toggle("active", key === active);
+      });
+      sidebarTabBtns.forEach((btn) => {
+        const isCurrent = btn.dataset.sidebarTab === active;
+        btn.classList.toggle("active", isCurrent);
+        btn.setAttribute("aria-selected", String(isCurrent));
+      });
+    };
+    window.setTheme = (theme) => {
+      const isDark = theme === "dark";
+      document.documentElement.dataset.theme = isDark ? "dark" : "light";
+      themeToggleBtn.setAttribute("aria-checked", String(isDark));
+    };
     window.setHistoryOpen = (open, panelWidth) => {
       if (panelWidth) {
         chromeEl.style.setProperty("--history-width", panelWidth + "px");
       }
-      historyBtn.classList.toggle("active", open);
+      sidebarBtn.classList.toggle("active", open);
       workspaceEl.inert = !open;
       chromeEl.classList.toggle("history-open", open);
       if (!open) resetClearBtn();

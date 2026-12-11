@@ -32,11 +32,13 @@ enum UserEvent {
     UrlChanged(i64, String, bool),
     TitleChanged(i64, String),
     ToggleHistory,
+    ToggleSidebar,
     CloseHistory,
     HistorySearch(String),
     HistoryOpenUrl(String),
     HistoryDelete(i64),
     HistoryClear,
+    SetTheme(bool),
     WinDrag,
     WinMinimize,
     WinMaximize,
@@ -302,7 +304,15 @@ fn build_child(parent: &ChildParent, builder: WebViewBuilder<'_>) -> wry::Result
     builder.build_as_child(parent)
 }
 
-fn configure_chrome_webview(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
+fn wry_theme(dark_mode: bool) -> wry::Theme {
+    if dark_mode {
+        wry::Theme::Dark
+    } else {
+        wry::Theme::Light
+    }
+}
+
+fn configure_chrome_webview(builder: WebViewBuilder<'_>, dark_mode: bool) -> WebViewBuilder<'_> {
     let builder = builder
         .with_devtools(false)
         .with_hotkeys_zoom(false)
@@ -311,8 +321,11 @@ fn configure_chrome_webview(builder: WebViewBuilder<'_>) -> WebViewBuilder<'_> {
     #[cfg(target_os = "windows")]
     let builder = {
         use wry::WebViewBuilderExtWindows;
-        builder.with_browser_accelerator_keys(false)
+        builder
+            .with_browser_accelerator_keys(false)
+            .with_theme(wry_theme(dark_mode))
     };
+    let _ = dark_mode;
     builder
 }
 
@@ -320,6 +333,7 @@ fn build_tab_webview(
     tab_id: i64,
     url: &str,
     bounds: Rect,
+    dark_mode: bool,
     proxy: &EventLoopProxy<UserEvent>,
     parent: &ChildParent,
     web_context: &mut WebContext,
@@ -328,37 +342,41 @@ fn build_tab_webview(
     let title_proxy = proxy.clone();
     let ipc_proxy = proxy.clone();
     let new_tab_proxy = proxy.clone();
-    build_child(
-        parent,
-        WebViewBuilder::new_with_web_context(web_context)
-            .with_url(url)
-            .with_bounds(bounds)
-            .with_initialization_script(KEYBIND_SCRIPT)
-            .with_ipc_handler(move |req| {
-                if let Some(event) = parse_shared_ipc(req.body()) {
-                    let _ = ipc_proxy.send_event(event);
-                }
-            })
-            .with_on_page_load_handler(move |event, loaded_url| {
-                if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
-                    let is_finished = matches!(event, PageLoadEvent::Finished);
-                    let _ = load_proxy.send_event(UserEvent::UrlChanged(
-                        tab_id,
-                        loaded_url,
-                        is_finished,
-                    ));
-                }
-            })
-            .with_document_title_changed_handler(move |title| {
-                let _ = title_proxy.send_event(UserEvent::TitleChanged(tab_id, title));
-            })
-            .with_new_window_req_handler(move |req_url, _| {
-                if !req_url.trim().is_empty() {
-                    let _ = new_tab_proxy.send_event(UserEvent::NewTab(Some(req_url)));
-                }
-                NewWindowResponse::Deny
-            }),
-    )
+    let builder = WebViewBuilder::new_with_web_context(web_context)
+        .with_url(url)
+        .with_bounds(bounds)
+        .with_initialization_script(KEYBIND_SCRIPT)
+        .with_ipc_handler(move |req| {
+            if let Some(event) = parse_shared_ipc(req.body()) {
+                let _ = ipc_proxy.send_event(event);
+            }
+        })
+        .with_on_page_load_handler(move |event, loaded_url| {
+            if matches!(event, PageLoadEvent::Started | PageLoadEvent::Finished) {
+                let is_finished = matches!(event, PageLoadEvent::Finished);
+                let _ = load_proxy.send_event(UserEvent::UrlChanged(
+                    tab_id,
+                    loaded_url,
+                    is_finished,
+                ));
+            }
+        })
+        .with_document_title_changed_handler(move |title| {
+            let _ = title_proxy.send_event(UserEvent::TitleChanged(tab_id, title));
+        })
+        .with_new_window_req_handler(move |req_url, _| {
+            if !req_url.trim().is_empty() {
+                let _ = new_tab_proxy.send_event(UserEvent::NewTab(Some(req_url)));
+            }
+            NewWindowResponse::Deny
+        });
+    #[cfg(target_os = "windows")]
+    let builder = {
+        use wry::WebViewBuilderExtWindows;
+        builder.with_theme(wry_theme(dark_mode))
+    };
+    let _ = dark_mode;
+    build_child(parent, builder)
 }
 
 fn sync_toolbar(toolbar: &WebView, tabs: &[TabState], active_id: i64, window: &tao::window::Window) {
@@ -374,6 +392,34 @@ fn sync_toolbar(toolbar: &WebView, tabs: &[TabState], active_id: i64, window: &t
         };
         window.set_title(&label);
     }
+}
+
+fn apply_theme(
+    dark_mode: bool,
+    toolbar: &WebView,
+    tabs: &[TabState],
+    window: &tao::window::Window,
+) {
+    let theme_str = if dark_mode { "dark" } else { "light" };
+    let _ = toolbar.evaluate_script(&format!("window.setTheme(\"{theme_str}\")"));
+    window.set_theme(Some(if dark_mode {
+        tao::window::Theme::Dark
+    } else {
+        tao::window::Theme::Light
+    }));
+    #[cfg(target_os = "windows")]
+    {
+        use wry::WebViewExtWindows;
+        let theme = wry_theme(dark_mode);
+        let _ = toolbar.set_theme(theme);
+        for tab in tabs {
+            if let Some(wv) = &tab.webview {
+                let _ = wv.set_theme(theme);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = tabs;
 }
 
 fn sync_history(
@@ -398,6 +444,7 @@ fn sync_tab_visibility(
     tabs: &mut [TabState],
     active_id: i64,
     bounds: Rect,
+    dark_mode: bool,
     proxy: &EventLoopProxy<UserEvent>,
     parent: &ChildParent,
     web_context: &mut WebContext,
@@ -406,7 +453,7 @@ fn sync_tab_visibility(
         if tab.id == active_id {
             if tab.webview.is_none() {
                 if let Ok(wv) =
-                    build_tab_webview(tab.id, &tab.url, bounds, proxy, parent, web_context)
+                    build_tab_webview(tab.id, &tab.url, bounds, dark_mode, proxy, parent, web_context)
                 {
                     tab.webview = Some(wv);
                 }
@@ -466,6 +513,11 @@ fn main() -> wry::Result<()> {
         })
         .collect();
 
+    let mut dark_mode = db
+        .get_setting("theme")
+        .ok()
+        .flatten()
+        .is_some_and(|v| v == "dark");
     let saved_window = db.load_window_state().ok().flatten().unwrap_or(WindowState {
         width: 1200.0,
         height: 800.0,
@@ -485,6 +537,11 @@ fn main() -> wry::Result<()> {
         .with_decorations(false)
         .with_inner_size(normal_size)
         .with_maximized(saved_window.maximized)
+        .with_theme(Some(if dark_mode {
+            tao::window::Theme::Dark
+        } else {
+            tao::window::Theme::Light
+        }))
         .build(&event_loop)
         .expect("failed to create window");
     if saved_window.minimized {
@@ -552,8 +609,11 @@ fn main() -> wry::Result<()> {
                         UserEvent::HistoryDelete(id)
                     } else {
                         match msg.as_str() {
+                            "sidebar:toggle" => UserEvent::ToggleSidebar,
                             "history:close" => UserEvent::CloseHistory,
                             "history:clear" => UserEvent::HistoryClear,
+                            "theme:dark" => UserEvent::SetTheme(true),
+                            "theme:light" => UserEvent::SetTheme(false),
                             "win:drag" => UserEvent::WinDrag,
                             "win:minimize" => UserEvent::WinMinimize,
                             "win:maximize" => UserEvent::WinMaximize,
@@ -563,6 +623,7 @@ fn main() -> wry::Result<()> {
                     };
                     let _ = ipc_proxy.send_event(event);
                 }),
+            dark_mode,
         ),
     )?;
 
@@ -570,6 +631,7 @@ fn main() -> wry::Result<()> {
         &mut tabs,
         active_id,
         content_bounds(initial_size.width, initial_size.height, history_open),
+        dark_mode,
         &proxy,
         &parent,
         &mut web_context,
@@ -616,6 +678,7 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::ToolbarReady => {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
+                    apply_theme(dark_mode, &toolbar, &tabs, &window);
                     let size: LogicalSize<f64> =
                         window.inner_size().to_logical(window.scale_factor());
                     sync_history(&toolbar, &db, &history_query, history_open, size.width);
@@ -667,6 +730,7 @@ fn main() -> wry::Result<()> {
                             &mut tabs,
                             active_id,
                             content_bounds_progress(size.width, size.height, sidebar_progress),
+                            dark_mode,
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -692,6 +756,7 @@ fn main() -> wry::Result<()> {
                             &mut tabs,
                             active_id,
                             content_bounds_progress(size.width, size.height, sidebar_progress),
+                            dark_mode,
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -719,6 +784,7 @@ fn main() -> wry::Result<()> {
                             &mut tabs,
                             active_id,
                             content_bounds_progress(size.width, size.height, sidebar_progress),
+                            dark_mode,
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -763,6 +829,7 @@ fn main() -> wry::Result<()> {
                             &mut tabs,
                             active_id,
                             content_bounds_progress(size.width, size.height, sidebar_progress),
+                            dark_mode,
                             &proxy,
                             tab_parent,
                             &mut web_context,
@@ -800,10 +867,11 @@ fn main() -> wry::Result<()> {
                     }
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
                 }
-                UserEvent::ToggleHistory | UserEvent::CloseHistory => {
+                UserEvent::ToggleHistory | UserEvent::ToggleSidebar | UserEvent::CloseHistory => {
                     let was_open = history_open;
+                    let open_history_tab = matches!(user_event, UserEvent::ToggleHistory) && !was_open;
                     history_open = match user_event {
-                        UserEvent::ToggleHistory => !history_open,
+                        UserEvent::ToggleHistory | UserEvent::ToggleSidebar => !history_open,
                         UserEvent::CloseHistory => false,
                         _ => history_open,
                     };
@@ -819,7 +887,15 @@ fn main() -> wry::Result<()> {
                         window.inner_size().to_logical(window.scale_factor());
                     let sidebar_visible = history_open || sidebar_progress > 0.0;
                     let _ = toolbar.set_bounds(toolbar_bounds(size.width, size.height, sidebar_visible));
+                    if open_history_tab {
+                        let _ = toolbar.evaluate_script("window.setSidebarTab(\"history\")");
+                    }
                     sync_history(&toolbar, &db, &history_query, history_open, size.width);
+                }
+                UserEvent::SetTheme(is_dark) => {
+                    dark_mode = is_dark;
+                    let _ = db.set_setting("theme", if dark_mode { "dark" } else { "light" });
+                    apply_theme(dark_mode, &toolbar, &tabs, &window);
                 }
                 UserEvent::HistorySearch(query) => {
                     history_query = query;
