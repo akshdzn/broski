@@ -62,6 +62,7 @@ enum UserEvent {
     SetSearchEngine(String),
     SetSearchAutocomplete(bool),
     SetStartpage(String),
+    SetBackdrop(String),
     WinDrag,
     WinMinimize,
     WinMaximize,
@@ -259,6 +260,15 @@ fn normalize_startpage(url: &str) -> &'static str {
         "https://www.startpage.com" => "https://www.startpage.com",
         "about:blank" => "about:blank",
         _ => HOME_URL,
+    }
+}
+
+fn normalize_backdrop(val: &str) -> &'static str {
+    match val {
+        "mica" => "mica",
+        "acrylic" => "acrylic",
+        "tabbed" => "tabbed",
+        _ => "none",
     }
 }
 
@@ -705,9 +715,7 @@ fn close_autocomplete(
 }
 
 #[cfg(target_os = "windows")]
-fn disable_window_transitions(window: &tao::window::Window) {
-    use tao::platform::windows::WindowExtWindows;
-    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+mod dwm {
     #[link(name = "dwmapi")]
     unsafe extern "system" {
         fn DwmSetWindowAttribute(
@@ -717,14 +725,42 @@ fn disable_window_transitions(window: &tao::window::Window) {
             cb_attribute: u32,
         ) -> i32;
     }
-    let val: i32 = 1;
-    unsafe {
-        DwmSetWindowAttribute(
-            window.hwnd(),
-            DWMWA_TRANSITIONS_FORCEDISABLED,
-            &val,
-            std::mem::size_of::<i32>() as u32,
-        );
+
+    pub fn disable_transitions(window: &tao::window::Window) {
+        use tao::platform::windows::WindowExtWindows;
+        const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+        let val: i32 = 1;
+        unsafe {
+            DwmSetWindowAttribute(
+                window.hwnd(),
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &val,
+                std::mem::size_of::<i32>() as u32,
+            );
+        }
+    }
+
+    pub fn apply_backdrop(window: &tao::window::Window, backdrop: &str, dark_mode: bool) {
+        let _ = window_vibrancy::clear_mica(window);
+        let _ = window_vibrancy::clear_acrylic(window);
+        let _ = window_vibrancy::clear_tabbed(window);
+        match backdrop {
+            "mica" => {
+                let _ = window_vibrancy::apply_mica(window, Some(dark_mode));
+            }
+            "acrylic" => {
+                let tint = if dark_mode {
+                    Some((18, 18, 22, 125))
+                } else {
+                    Some((245, 245, 248, 125))
+                };
+                let _ = window_vibrancy::apply_acrylic(window, tint);
+            }
+            "tabbed" => {
+                let _ = window_vibrancy::apply_tabbed(window, Some(dark_mode));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -841,6 +877,12 @@ fn main() -> wry::Result<()> {
         .ok()
         .flatten()
         .is_some_and(|v| v == "dark");
+    let mut backdrop = db
+        .get_setting("backdrop")
+        .ok()
+        .flatten()
+        .map(|v| normalize_backdrop(&v).to_string())
+        .unwrap_or_else(|| "none".to_string());
     let saved_window = db.load_window_state().ok().flatten().unwrap_or(WindowState {
         width: 1200.0,
         height: 800.0,
@@ -855,7 +897,7 @@ fn main() -> wry::Result<()> {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let window_builder = WindowBuilder::new()
         .with_title("broski")
         .with_decorations(false)
         .with_inner_size(normal_size)
@@ -864,12 +906,22 @@ fn main() -> wry::Result<()> {
             tao::window::Theme::Dark
         } else {
             tao::window::Theme::Light
-        }))
+        }));
+    #[cfg(target_os = "windows")]
+    let window_builder = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        window_builder
+            .with_transparent(true)
+            .with_no_redirection_bitmap(true)
+    };
+    let window = window_builder
         .build(&event_loop)
         .expect("failed to create window");
     if saved_window.minimized {
         window.set_minimized(true);
     }
+    #[cfg(target_os = "windows")]
+    dwm::apply_backdrop(&window, &backdrop, dark_mode);
 
     let initial_size: LogicalSize<f64> = window.inner_size().to_logical(window.scale_factor());
 
@@ -899,11 +951,15 @@ fn main() -> wry::Result<()> {
 
     let ipc_proxy = proxy.clone();
     let ready_proxy = proxy.clone();
+    let toolbar_builder = WebViewBuilder::new_with_web_context(&mut web_context)
+        .with_html(TOOLBAR_HTML);
+    #[cfg(target_os = "windows")]
+    let toolbar_builder = toolbar_builder.with_transparent(true);
+
     let toolbar = build_child(
         &parent,
         configure_chrome_webview(
-            WebViewBuilder::new_with_web_context(&mut web_context)
-                .with_html(TOOLBAR_HTML)
+            toolbar_builder
                 .with_bounds(toolbar_bounds(initial_size.width, initial_size.height, history_open))
                 .with_initialization_script(KEYBIND_SCRIPT)
                 .with_on_page_load_handler(move |event, _| {
@@ -943,6 +999,8 @@ fn main() -> wry::Result<()> {
                         UserEvent::SetSearchAutocomplete(enabled != "false")
                     } else if let Some(sp) = msg.strip_prefix("setting:startpage:") {
                         UserEvent::SetStartpage(sp.to_string())
+                    } else if let Some(bd) = msg.strip_prefix("setting:backdrop:") {
+                        UserEvent::SetBackdrop(bd.to_string())
                     } else {
                         match msg.as_str() {
                             "sidebar:toggle" => UserEvent::ToggleSidebar,
@@ -984,7 +1042,7 @@ fn main() -> wry::Result<()> {
         .build(&event_loop)
         .expect("failed to create autocomplete window");
     #[cfg(target_os = "windows")]
-    disable_window_transitions(&ac_window);
+    dwm::disable_transitions(&ac_window);
 
     let ac_ipc_proxy = proxy.clone();
     let ac_wv_builder = configure_chrome_webview(
@@ -1095,9 +1153,11 @@ fn main() -> wry::Result<()> {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
                     apply_theme(dark_mode, &toolbar, &ac_webview, &tabs, &window);
                     let _ = toolbar.evaluate_script(&format!(
-                        "window.setPrefs({},{},{search_autocomplete})",
+                        "window.setPrefs({},{},{search_autocomplete},{},{})",
                         json_string(&search_engine),
                         json_string(&startpage),
+                        json_string(&backdrop),
+                        cfg!(target_os = "windows"),
                     ));
                     let size: LogicalSize<f64> =
                         window.inner_size().to_logical(window.scale_factor());
@@ -1323,6 +1383,8 @@ fn main() -> wry::Result<()> {
                     dark_mode = is_dark;
                     let _ = db.set_setting("theme", if dark_mode { "dark" } else { "light" });
                     apply_theme(dark_mode, &toolbar, &ac_webview, &tabs, &window);
+                    #[cfg(target_os = "windows")]
+                    dwm::apply_backdrop(&window, &backdrop, dark_mode);
                     if changed {
                         for tab in &tabs {
                             if let Some(wv) = &tab.webview {
@@ -1345,6 +1407,12 @@ fn main() -> wry::Result<()> {
                 UserEvent::SetStartpage(sp) => {
                     startpage = normalize_startpage(&sp).to_string();
                     let _ = db.set_setting("startpage", &startpage);
+                }
+                UserEvent::SetBackdrop(bd) => {
+                    backdrop = normalize_backdrop(&bd).to_string();
+                    let _ = db.set_setting("backdrop", &backdrop);
+                    #[cfg(target_os = "windows")]
+                    dwm::apply_backdrop(&window, &backdrop, dark_mode);
                 }
                 UserEvent::HistorySearch(query) => {
                     history_query = query;
@@ -1548,6 +1616,10 @@ mod tests {
     #[test]
     fn normalizes_urls_and_queries() {
         assert_eq!(normalize_url(""), "https://example.com");
+        assert_eq!(super::normalize_backdrop("mica"), "mica");
+        assert_eq!(super::normalize_backdrop("acrylic"), "acrylic");
+        assert_eq!(super::normalize_backdrop("tabbed"), "tabbed");
+        assert_eq!(super::normalize_backdrop("unknown"), "none");
         assert_eq!(normalize_url("https://rust-lang.org"), "https://rust-lang.org");
         assert_eq!(normalize_url("http://localhost:3000"), "http://localhost:3000");
         assert_eq!(normalize_url("localhost:8080/test"), "http://localhost:8080/test");

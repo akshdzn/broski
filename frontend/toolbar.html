@@ -59,6 +59,54 @@
     color: var(--text-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
+  :root[data-backdrop="mica"],
+  :root[data-backdrop="acrylic"],
+  :root[data-backdrop="tabbed"] {
+    --bg-app: transparent;
+    --bg-bar: transparent;
+    --bg-tab: rgba(255, 255, 255, 0.14);
+    --bg-surface: rgba(255, 255, 255, 0.32);
+    --bg-hover: rgba(255, 255, 255, 0.48);
+    --bg-btn-hover: rgba(255, 255, 255, 0.44);
+    --bg-btn-active: rgba(255, 255, 255, 0.58);
+  }
+  :root[data-theme="dark"][data-backdrop="mica"],
+  :root[data-theme="dark"][data-backdrop="acrylic"],
+  :root[data-theme="dark"][data-backdrop="tabbed"] {
+    --bg-app: transparent;
+    --bg-bar: transparent;
+    --bg-tab: rgba(255, 255, 255, 0.06);
+    --bg-surface: rgba(255, 255, 255, 0.08);
+    --bg-hover: rgba(255, 255, 255, 0.14);
+    --bg-btn-hover: rgba(255, 255, 255, 0.12);
+    --bg-btn-active: rgba(255, 255, 255, 0.18);
+  }
+  :root[data-backdrop="mica"] .tab.active,
+  :root[data-backdrop="acrylic"] .tab.active,
+  :root[data-backdrop="tabbed"] .tab.active {
+    background: rgba(255, 255, 255, 0.42);
+  }
+  :root[data-theme="dark"][data-backdrop="mica"] .tab.active,
+  :root[data-theme="dark"][data-backdrop="acrylic"] .tab.active,
+  :root[data-theme="dark"][data-backdrop="tabbed"] .tab.active {
+    background: rgba(255, 255, 255, 0.14);
+  }
+  :root[data-backdrop="mica"] .history-panel,
+  :root[data-backdrop="acrylic"] .history-panel,
+  :root[data-backdrop="tabbed"] .history-panel {
+    background: rgba(255, 255, 255, 0.18);
+  }
+  :root[data-theme="dark"][data-backdrop="mica"] .history-panel,
+  :root[data-theme="dark"][data-backdrop="acrylic"] .history-panel,
+  :root[data-theme="dark"][data-backdrop="tabbed"] .history-panel {
+    background: rgba(0, 0, 0, 0.18);
+  }
+  .windows-only {
+    display: none;
+  }
+  .windows-only.visible {
+    display: flex;
+  }
   .chrome {
     display: flex;
     flex-direction: column;
@@ -591,6 +639,18 @@
                 <option value="about:blank">Blank Page</option>
               </select>
             </div>
+            <div class="setting-row windows-only" id="backdrop-setting-row">
+              <div>
+                <div class="setting-label">Window backdrop</div>
+                <div class="setting-desc">Windows background blur (Win 11+)</div>
+              </div>
+              <select class="setting-select" id="backdrop-select" aria-label="Window backdrop">
+                <option value="none">None</option>
+                <option value="mica">Mica</option>
+                <option value="acrylic">Acrylic</option>
+                <option value="tabbed">Mica Alt</option>
+              </select>
+            </div>
           </div>
         </div>
         <div class="sidebar-tabs" role="tablist">
@@ -612,6 +672,8 @@
     const searchAcToggleBtn = document.getElementById("search-ac-toggle");
     const searchEngineSelect = document.getElementById("search-engine-select");
     const startpageSelect = document.getElementById("startpage-select");
+    const backdropSettingRow = document.getElementById("backdrop-setting-row");
+    const backdropSelect = document.getElementById("backdrop-select");
     const sidebarTabBtns = document.querySelectorAll(".sidebar-tab-btn");
     const sidebarViews = {
       history: document.getElementById("sidebar-view-history"),
@@ -666,6 +728,10 @@
     });
     startpageSelect.addEventListener("change", () => {
       window.ipc.postMessage("setting:startpage:" + startpageSelect.value);
+    });
+    backdropSelect.addEventListener("change", () => {
+      document.documentElement.dataset.backdrop = backdropSelect.value;
+      window.ipc.postMessage("setting:backdrop:" + backdropSelect.value);
     });
     historySearchEl.addEventListener("input", () => {
       window.ipc.postMessage("history:search:" + historySearchEl.value);
@@ -764,11 +830,18 @@
       document.documentElement.dataset.theme = isDark ? "dark" : "light";
       themeToggleBtn.setAttribute("aria-checked", String(isDark));
     };
-    window.setPrefs = (searchEngine, startpage, searchAutocomplete) => {
+    window.setPrefs = (searchEngine, startpage, searchAutocomplete, backdrop, isWindows) => {
       if (searchEngine) searchEngineSelect.value = searchEngine;
       if (startpage) startpageSelect.value = startpage;
       if (typeof searchAutocomplete === "boolean") {
         searchAcToggleBtn.setAttribute("aria-checked", String(searchAutocomplete));
+      }
+      if (isWindows) {
+        backdropSettingRow.classList.add("visible");
+        if (backdrop) {
+          backdropSelect.value = backdrop;
+          document.documentElement.dataset.backdrop = backdrop;
+        }
       }
     };
     window.setHistoryOpen = (open, panelWidth) => {
