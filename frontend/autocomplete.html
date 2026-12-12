@@ -2,6 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
+<script src="https://unpkg.com/reicon/cdn/reicon.js"></script>
 <style>
   :root {
     --bg-surface: #ffffff;
@@ -38,7 +39,7 @@
     height: 100%;
     background: var(--bg-surface);
     border: 1px solid var(--border);
-    border-radius: 6px;
+    border-radius: 10px;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -208,35 +209,12 @@
     };
 
     const makeIcon = (kind) => {
-      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-      svg.setAttribute("class", "ac-icon");
-      svg.setAttribute("viewBox", "0 0 24 24");
-      svg.setAttribute("fill", "none");
-      svg.setAttribute("stroke", "currentColor");
-      svg.setAttribute("stroke-width", "2");
-      svg.setAttribute("stroke-linecap", "round");
-      svg.setAttribute("stroke-linejoin", "round");
-      if (kind === "search") {
-        const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        c.setAttribute("cx", "11");
-        c.setAttribute("cy", "11");
-        c.setAttribute("r", "7");
-        const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
-        l.setAttribute("x1", "16.5");
-        l.setAttribute("y1", "16.5");
-        l.setAttribute("x2", "21");
-        l.setAttribute("y2", "21");
-        svg.append(c, l);
-      } else {
-        const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-        c.setAttribute("cx", "12");
-        c.setAttribute("cy", "12");
-        c.setAttribute("r", "9");
-        const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
-        p.setAttribute("points", "12 7 12 12 15.5 14");
-        svg.append(c, p);
-      }
-      return svg;
+      const icon = document.createElement("re-icon");
+      icon.className = "ac-icon";
+      icon.setAttribute("icon", kind === "search" ? "search" : "clock");
+      icon.setAttribute("size", "14");
+      icon.setAttribute("decorative", "");
+      return icon;
     };
 
     window.setResults = (nextEntries) => {
