@@ -271,6 +271,45 @@ impl TabDb {
         }
     }
 
+    /// Searches history for autocomplete, returning at most one (most recent) entry per URL.
+    pub fn search_history_unique(&self, query: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let trimmed = query.trim();
+        let limit = limit as i64;
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                visited_at: row.get(3)?,
+            })
+        };
+
+        if trimmed.is_empty() {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, MAX(visited_at) AS visited_at
+                 FROM history
+                 GROUP BY url
+                 ORDER BY visited_at DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], map_row)?;
+            rows.collect()
+        } else {
+            let pattern = format!("%{}%", escape_like(trimmed));
+            let mut stmt = self.conn.prepare(
+                "SELECT id, url, title, MAX(visited_at) AS visited_at
+                 FROM history
+                 WHERE url LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                    OR title LIKE ?1 ESCAPE '\\' COLLATE NOCASE
+                 GROUP BY url
+                 ORDER BY visited_at DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit], map_row)?;
+            rows.collect()
+        }
+    }
+
     pub fn delete_history_entry(&self, id: i64) -> Result<()> {
         self.conn
             .execute("DELETE FROM history WHERE id = ?1", params![id])?;
@@ -450,6 +489,11 @@ mod tests {
         let literal_like = db.search_history("100%", 50).unwrap();
         assert_eq!(literal_like.len(), 1);
         assert_eq!(literal_like[0].url, "https://100_percent.test/a%b");
+
+        let unique = db.search_history_unique("example.com", 50).unwrap();
+        assert_eq!(unique.len(), 1);
+        assert_eq!(unique[0].visited_at, 1050);
+        assert_eq!(unique[0].title, "Example Latest");
 
         // Deleting only the newer example.com visit keeps the older one.
         db.delete_history_entry(all[1].id).unwrap();

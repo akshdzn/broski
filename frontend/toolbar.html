@@ -571,6 +571,13 @@
             </div>
             <div class="setting-row">
               <div>
+                <div class="setting-label">Search autocomplete</div>
+                <div class="setting-desc">Fetch live search suggestions while typing</div>
+              </div>
+              <button type="button" class="theme-switch" id="search-ac-toggle" role="switch" aria-checked="true" aria-label="Toggle search autocomplete"></button>
+            </div>
+            <div class="setting-row">
+              <div>
                 <div class="setting-label">Startpage</div>
                 <div class="setting-desc">Opened in new and empty tabs</div>
               </div>
@@ -602,6 +609,7 @@
     const historyListEl = document.getElementById("history-list");
     const historyClearBtn = document.getElementById("history-clear");
     const themeToggleBtn = document.getElementById("theme-toggle");
+    const searchAcToggleBtn = document.getElementById("search-ac-toggle");
     const searchEngineSelect = document.getElementById("search-engine-select");
     const startpageSelect = document.getElementById("startpage-select");
     const sidebarTabBtns = document.querySelectorAll(".sidebar-tab-btn");
@@ -610,6 +618,12 @@
       settings: document.getElementById("sidebar-view-settings"),
     };
     let clearConfirmTimer = null;
+
+    const sendAcOpen = () => {
+      const r = input.getBoundingClientRect();
+      const geom = [r.left, r.top, r.width, r.height].map((n) => n.toFixed(2)).join(",");
+      window.ipc.postMessage("ac:open:" + geom);
+    };
 
     document.getElementById("nav-form").addEventListener("submit", (e) => {
       e.preventDefault();
@@ -642,6 +656,11 @@
       const nextDark = document.documentElement.dataset.theme !== "dark";
       window.ipc.postMessage(nextDark ? "theme:dark" : "theme:light");
     });
+    searchAcToggleBtn.addEventListener("click", () => {
+      const nextEnabled = searchAcToggleBtn.getAttribute("aria-checked") !== "true";
+      searchAcToggleBtn.setAttribute("aria-checked", String(nextEnabled));
+      window.ipc.postMessage("setting:search_autocomplete:" + nextEnabled);
+    });
     searchEngineSelect.addEventListener("change", () => {
       window.ipc.postMessage("setting:search_engine:" + searchEngineSelect.value);
     });
@@ -673,7 +692,13 @@
         clearConfirmTimer = setTimeout(resetClearBtn, 3000);
       }
     });
-    input.addEventListener("focus", () => input.select());
+    input.addEventListener("mousedown", (e) => {
+      if (e.button === 0) {
+        e.preventDefault();
+        sendAcOpen();
+      }
+    });
+    input.addEventListener("focus", () => sendAcOpen());
 
     // Keep the UI WebView behaving like native chrome rather than a web page.
     document.addEventListener("contextmenu", (e) => {
@@ -739,9 +764,12 @@
       document.documentElement.dataset.theme = isDark ? "dark" : "light";
       themeToggleBtn.setAttribute("aria-checked", String(isDark));
     };
-    window.setPrefs = (searchEngine, startpage) => {
+    window.setPrefs = (searchEngine, startpage, searchAutocomplete) => {
       if (searchEngine) searchEngineSelect.value = searchEngine;
       if (startpage) startpageSelect.value = startpage;
+      if (typeof searchAutocomplete === "boolean") {
+        searchAcToggleBtn.setAttribute("aria-checked", String(searchAutocomplete));
+      }
     };
     window.setHistoryOpen = (open, panelWidth) => {
       if (panelWidth) {
@@ -815,12 +843,11 @@
     };
 
     window.setUrl = (url) => {
-      if (document.activeElement !== input) input.value = url;
+      input.value = url;
     };
 
     window.focusUrl = () => {
-      input.focus();
-      input.select();
+      sendAcOpen();
     };
 
     window.setTabs = (tabs, activeId) => {

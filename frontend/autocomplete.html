@@ -1,0 +1,281 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  :root {
+    --bg-surface: #ffffff;
+    --bg-hover: #f9fafb;
+    --border: #d1d5db;
+    --border-subtle: #e5e7eb;
+    --text-primary: #111827;
+    --text-muted: #6b7280;
+    --accent-soft: #dbeafe;
+    --accent-text: #1d4ed8;
+    --accent-ring: rgba(37, 99, 235, 0.2);
+  }
+  :root[data-theme="dark"] {
+    --bg-surface: #222226;
+    --bg-hover: #2c2c32;
+    --border: #3f3f46;
+    --border-subtle: #2e2e34;
+    --text-primary: #f4f4f5;
+    --text-muted: #a1a1aa;
+    --accent-soft: rgba(59, 130, 246, 0.2);
+    --accent-text: #60a5fa;
+    --accent-ring: rgba(59, 130, 246, 0.3);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    color: var(--text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    user-select: none;
+  }
+  .ac-shell {
+    height: 100%;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  #ac-form {
+    flex-shrink: 0;
+  }
+  #ac-url {
+    width: 100%;
+    height: var(--url-height, 28px);
+    padding: 0 9px;
+    border: none;
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 13px;
+    outline: none;
+    user-select: text;
+  }
+  #ac-url:focus {
+    box-shadow: inset 0 0 0 2px var(--accent-ring);
+  }
+  .ac-list {
+    display: none;
+    flex: 1;
+    padding: 4px;
+    border-top: 1px solid var(--border-subtle);
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .ac-list.visible {
+    display: flex;
+  }
+  .ac-item {
+    height: 40px;
+    flex-shrink: 0;
+    padding: 0 8px;
+    border-radius: 5px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+  }
+  .ac-icon {
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+  .ac-item.selected .ac-icon {
+    color: var(--accent-text);
+  }
+  .ac-text {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .ac-item:hover {
+    background: var(--bg-hover);
+  }
+  .ac-item.selected {
+    background: var(--accent-soft);
+  }
+  .ac-item.selected .ac-title {
+    color: var(--accent-text);
+  }
+  .ac-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.25;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .ac-url {
+    font-size: 11px;
+    line-height: 1.25;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+  <div class="ac-shell">
+    <form id="ac-form">
+      <input id="ac-url" type="text" spellcheck="false" autocomplete="off" placeholder="Enter URL or search..." />
+    </form>
+    <div class="ac-list" id="ac-list" role="listbox"></div>
+  </div>
+  <script>
+    const formEl = document.getElementById("ac-form");
+    const urlInput = document.getElementById("ac-url");
+    const listEl = document.getElementById("ac-list");
+    let entries = [];
+    let selectedIndex = -1;
+
+    document.addEventListener("contextmenu", (e) => {
+      if (e.target.tagName !== "INPUT") e.preventDefault();
+    });
+    window.addEventListener("keydown", (e) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = (e.key || "").toLowerCase();
+      const blocked =
+        (mod && !e.shiftKey && ["p", "s", "u", "f", "g", "j", "n", "+", "-", "=", "0"].includes(key)) ||
+        (mod && e.shiftKey && ["i", "j", "c"].includes(key)) ||
+        ["F3", "F7", "F12"].includes(e.key);
+      if (blocked) e.preventDefault();
+    });
+
+    const updateSelection = () => {
+      const items = listEl.children;
+      for (let i = 0; i < items.length; i++) {
+        const isSel = i === selectedIndex;
+        items[i].classList.toggle("selected", isSel);
+        items[i].setAttribute("aria-selected", String(isSel));
+      }
+    };
+
+    urlInput.addEventListener("input", () => {
+      window.ipc.postMessage("ac:query:" + urlInput.value);
+    });
+
+    urlInput.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown" && entries.length > 0) {
+        e.preventDefault();
+        selectedIndex = (selectedIndex + 1) % entries.length;
+        updateSelection();
+      } else if (e.key === "ArrowUp" && entries.length > 0) {
+        e.preventDefault();
+        selectedIndex = selectedIndex <= 0 ? entries.length - 1 : selectedIndex - 1;
+        updateSelection();
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        window.ipc.postMessage("ac:close");
+      }
+    });
+
+    window.addEventListener("blur", () => {
+      window.ipc.postMessage("ac:blur");
+    });
+
+    formEl.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (selectedIndex >= 0 && selectedIndex < entries.length) {
+        const item = entries[selectedIndex];
+        window.ipc.postMessage((item.kind === "search" ? "nav:" : "ac:select:") + item.url);
+      } else {
+        const val = urlInput.value.trim();
+        if (val) window.ipc.postMessage("nav:" + val);
+      }
+    });
+
+    window.setTheme = (theme) => {
+      document.documentElement.dataset.theme = theme === "dark" ? "dark" : "light";
+    };
+
+    window.openOmnibox = (url, urlHeight, nextEntries) => {
+      document.documentElement.style.setProperty("--url-height", Math.max(20, urlHeight - 2) + "px");
+      urlInput.value = url || "";
+      window.setResults(nextEntries);
+      urlInput.focus();
+      urlInput.select();
+    };
+
+    const makeIcon = (kind) => {
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      svg.setAttribute("class", "ac-icon");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("fill", "none");
+      svg.setAttribute("stroke", "currentColor");
+      svg.setAttribute("stroke-width", "2");
+      svg.setAttribute("stroke-linecap", "round");
+      svg.setAttribute("stroke-linejoin", "round");
+      if (kind === "search") {
+        const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        c.setAttribute("cx", "11");
+        c.setAttribute("cy", "11");
+        c.setAttribute("r", "7");
+        const l = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        l.setAttribute("x1", "16.5");
+        l.setAttribute("y1", "16.5");
+        l.setAttribute("x2", "21");
+        l.setAttribute("y2", "21");
+        svg.append(c, l);
+      } else {
+        const c = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+        c.setAttribute("cx", "12");
+        c.setAttribute("cy", "12");
+        c.setAttribute("r", "9");
+        const p = document.createElementNS("http://www.w3.org/2000/svg", "polyline");
+        p.setAttribute("points", "12 7 12 12 15.5 14");
+        svg.append(c, p);
+      }
+      return svg;
+    };
+
+    window.setResults = (nextEntries) => {
+      entries = Array.isArray(nextEntries) ? nextEntries : [];
+      if (selectedIndex >= entries.length) selectedIndex = -1;
+      listEl.replaceChildren();
+      listEl.classList.toggle("visible", entries.length > 0);
+      entries.forEach((item, idx) => {
+        const row = document.createElement("div");
+        const isSel = idx === selectedIndex;
+        row.className = "ac-item" + (isSel ? " selected" : "");
+        row.setAttribute("role", "option");
+        row.setAttribute("aria-selected", String(isSel));
+        row.addEventListener("mousedown", (e) => {
+          e.preventDefault();
+          if (e.button === 0) {
+            window.ipc.postMessage((item.kind === "search" ? "nav:" : "ac:select:") + item.url);
+          }
+        });
+
+        const text = document.createElement("div");
+        text.className = "ac-text";
+
+        const title = document.createElement("div");
+        title.className = "ac-title";
+        title.textContent = item.title || item.url;
+        text.appendChild(title);
+
+        if (item.kind !== "search") {
+          const url = document.createElement("div");
+          url.className = "ac-url";
+          url.textContent = item.url;
+          text.appendChild(url);
+        }
+
+        row.append(makeIcon(item.kind), text);
+        listEl.appendChild(row);
+      });
+    };
+  </script>
+</body>
+</html>

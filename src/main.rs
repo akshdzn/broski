@@ -15,6 +15,9 @@ use wry::{NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBu
 const TOOLBAR_HEIGHT: f64 = 82.0;
 const HISTORY_PANEL_WIDTH: f64 = 320.0;
 const HISTORY_LIMIT: usize = 200;
+const AUTOCOMPLETE_LIMIT: usize = 8;
+const AUTOCOMPLETE_ITEM_HEIGHT: f64 = 40.0;
+const AUTOCOMPLETE_PADDING: f64 = 9.0;
 const HOME_URL: &str = "https://example.com";
 const DEFAULT_SEARCH_ENGINE: &str = "duckduckgo";
 
@@ -41,8 +44,23 @@ enum UserEvent {
     HistoryOpenUrl(String),
     HistoryDelete(i64),
     HistoryClear,
+    AcOpen {
+        left: f64,
+        top: f64,
+        width: f64,
+        height: f64,
+    },
+    AcQuery(String),
+    AcSearchResults {
+        seq: u64,
+        suggestions: Vec<String>,
+    },
+    AcSelect(String),
+    AcBlur,
+    AcClose,
     SetTheme(bool),
     SetSearchEngine(String),
+    SetSearchAutocomplete(bool),
     SetStartpage(String),
     WinDrag,
     WinMinimize,
@@ -58,6 +76,7 @@ struct TabState {
 }
 
 const TOOLBAR_HTML: &str = include_str!("../frontend/toolbar.html");
+const AUTOCOMPLETE_HTML: &str = include_str!("../frontend/autocomplete.html");
 
 /// Shared Chrome-like keyboard shortcut handler injected into both the UI
 /// WebView and tab WebViews so shortcuts work regardless of which WebView has focus.
@@ -134,6 +153,32 @@ fn cycle_tab_id(tabs: &[TabState], active_id: i64, delta: isize) -> Option<i64> 
     let len = tabs.len() as isize;
     let next = (idx as isize + delta).rem_euclid(len) as usize;
     Some(tabs[next].id)
+}
+
+fn parse_ac_open(msg: &str) -> Option<(f64, f64, f64, f64)> {
+    let geom = msg.strip_prefix("ac:open:")?;
+    let mut parts = geom.split(',');
+    let left = parts.next()?.parse::<f64>().ok()?;
+    let top = parts.next()?.parse::<f64>().ok()?;
+    let width = parts.next()?.parse::<f64>().ok()?;
+    let height = parts.next()?.parse::<f64>().ok()?;
+    if parts.next().is_some()
+        || !left.is_finite()
+        || !top.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+    {
+        return None;
+    }
+    Some((left, top, width.max(120.0), height.max(24.0)))
+}
+
+fn omnibox_height(url_height: f64, count: usize) -> f64 {
+    if count == 0 {
+        url_height
+    } else {
+        url_height + (count.min(AUTOCOMPLETE_LIMIT) as f64) * AUTOCOMPLETE_ITEM_HEIGHT + AUTOCOMPLETE_PADDING
+    }
 }
 
 fn history_panel_width(window_width: f64) -> f64 {
@@ -227,6 +272,184 @@ fn search_url(engine: &str, encoded_query: &str) -> String {
         "ecosia" => format!("https://www.ecosia.org/search?q={encoded_query}"),
         _ => format!("https://duckduckgo.com/?q={encoded_query}"),
     }
+}
+
+fn suggest_url(engine: &str, encoded_query: &str) -> String {
+    match normalize_search_engine(engine) {
+        "google" => format!("https://suggestqueries.google.com/complete/search?client=firefox&q={encoded_query}"),
+        "bing" => format!("https://api.bing.com/osjson.aspx?query={encoded_query}"),
+        "brave" => format!("https://search.brave.com/api/suggest?q={encoded_query}"),
+        "kagi" => format!("https://kagi.com/api/autosuggest?q={encoded_query}"),
+        "startpage" => format!("https://www.startpage.com/osuggestions?q={encoded_query}"),
+        "ecosia" => format!("https://ac.ecosia.org/autocomplete?q={encoded_query}&type=list"),
+        _ => format!("https://duckduckgo.com/ac/?q={encoded_query}&type=list"),
+    }
+}
+
+fn should_fetch_suggestions(query: &str) -> bool {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    !lower.starts_with("http://")
+        && !lower.starts_with("https://")
+        && !lower.starts_with("about:")
+        && !lower.starts_with("file://")
+        && !lower.starts_with("data:")
+}
+
+fn parse_json_string_at(bytes: &[u8], mut i: usize) -> Option<(String, usize)> {
+    if bytes.get(i).copied() != Some(b'"') {
+        return None;
+    }
+    i += 1;
+    let mut out = String::new();
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Some((out, i + 1)),
+            b'\\' => {
+                i += 1;
+                let esc = *bytes.get(i)?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex = std::str::from_utf8(bytes.get(i + 1..i + 5)?).ok()?;
+                        let code = u32::from_str_radix(hex, 16).ok()?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                        i += 4;
+                    }
+                    other => out.push(other as char),
+                }
+                i += 1;
+            }
+            _ => {
+                let s = std::str::from_utf8(&bytes[i..]).ok()?;
+                let ch = s.chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    None
+}
+
+fn parse_opensearch_suggestions(json: &str) -> Vec<String> {
+    let bytes = json.as_bytes();
+    let skip_ws = |mut i: usize| {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        i
+    };
+    let mut i = skip_ws(0);
+    if bytes.get(i).copied() != Some(b'[') {
+        return Vec::new();
+    }
+    i = skip_ws(i + 1);
+    let Some((_, next_i)) = parse_json_string_at(bytes, i) else {
+        return Vec::new();
+    };
+    i = skip_ws(next_i);
+    if bytes.get(i).copied() != Some(b',') {
+        return Vec::new();
+    }
+    i = skip_ws(i + 1);
+    if bytes.get(i).copied() != Some(b'[') {
+        return Vec::new();
+    }
+    i = skip_ws(i + 1);
+
+    let mut out = Vec::new();
+    while i < bytes.len() && bytes[i] != b']' {
+        let Some((val, next_i)) = parse_json_string_at(bytes, i) else {
+            break;
+        };
+        let trimmed = val.trim();
+        if !trimmed.is_empty() && !out.iter().any(|s: &String| s.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+        i = skip_ws(next_i);
+        if bytes.get(i).copied() == Some(b',') {
+            i = skip_ws(i + 1);
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn fetch_search_suggestions(engine: &str, query: &str) -> Vec<String> {
+    let url = suggest_url(engine, &encode_query(query.trim()));
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-sS", "--max-time", "2", &url]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let Ok(body) = String::from_utf8(output.stdout) else {
+        return Vec::new();
+    };
+    parse_opensearch_suggestions(&body)
+}
+
+fn ac_items_count(history_len: usize, suggestions_len: usize) -> usize {
+    if suggestions_len == 0 {
+        history_len.min(AUTOCOMPLETE_LIMIT)
+    } else {
+        let hist_take = history_len.min(4);
+        (hist_take + suggestions_len).min(AUTOCOMPLETE_LIMIT)
+    }
+}
+
+fn ac_results_json(history: &[HistoryEntry], suggestions: &[String]) -> String {
+    let hist_take = if suggestions.is_empty() {
+        history.len().min(AUTOCOMPLETE_LIMIT)
+    } else {
+        history.len().min(4)
+    };
+    let sug_take = AUTOCOMPLETE_LIMIT.saturating_sub(hist_take);
+    let mut out = String::from("[");
+    let mut first = true;
+    for entry in history.iter().take(hist_take) {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&format!(
+            "{{\"kind\":\"history\",\"url\":{},\"title\":{}}}",
+            json_string(&entry.url),
+            json_string(&entry.title),
+        ));
+    }
+    for sug in suggestions.iter().take(sug_take) {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str(&format!(
+            "{{\"kind\":\"search\",\"url\":{},\"title\":{}}}",
+            json_string(sug),
+            json_string(sug),
+        ));
+    }
+    out.push(']');
+    out
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -443,11 +666,14 @@ fn sync_toolbar(toolbar: &WebView, tabs: &[TabState], active_id: i64, window: &t
 fn apply_theme(
     dark_mode: bool,
     toolbar: &WebView,
+    ac_webview: &WebView,
     tabs: &[TabState],
     window: &tao::window::Window,
 ) {
     let theme_str = if dark_mode { "dark" } else { "light" };
-    let _ = toolbar.evaluate_script(&format!("window.setTheme(\"{theme_str}\")"));
+    let script = format!("window.setTheme(\"{theme_str}\")");
+    let _ = toolbar.evaluate_script(&script);
+    let _ = ac_webview.evaluate_script(&script);
     window.set_theme(Some(if dark_mode {
         tao::window::Theme::Dark
     } else {
@@ -458,6 +684,7 @@ fn apply_theme(
         use wry::WebViewExtWindows;
         let theme = wry_theme(dark_mode);
         let _ = toolbar.set_theme(theme);
+        let _ = ac_webview.set_theme(theme);
         for tab in tabs {
             if let Some(wv) = &tab.webview {
                 let _ = wv.set_theme(theme);
@@ -466,6 +693,39 @@ fn apply_theme(
     }
     #[cfg(not(target_os = "windows"))]
     let _ = tabs;
+}
+
+fn close_autocomplete(
+    ac_window: &tao::window::Window,
+    ac_anchor: &mut Option<(f64, f64, f64, f64)>,
+) {
+    if ac_anchor.take().is_some() {
+        ac_window.set_visible(false);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn disable_window_transitions(window: &tao::window::Window) {
+    use tao::platform::windows::WindowExtWindows;
+    const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const i32,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    let val: i32 = 1;
+    unsafe {
+        DwmSetWindowAttribute(
+            window.hwnd(),
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &val,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
 }
 
 fn sync_history(
@@ -537,6 +797,11 @@ fn main() -> wry::Result<()> {
         .flatten()
         .map(|v| normalize_search_engine(&v).to_string())
         .unwrap_or_else(|| DEFAULT_SEARCH_ENGINE.to_string());
+    let mut search_autocomplete = db
+        .get_setting("search_autocomplete")
+        .ok()
+        .flatten()
+        .is_none_or(|v| v != "false");
     let mut startpage = db
         .get_setting("startpage")
         .ok()
@@ -665,8 +930,17 @@ fn main() -> wry::Result<()> {
                     } else if let Some(id_str) = msg.strip_prefix("history:delete:") {
                         let Ok(id) = id_str.parse::<i64>() else { return };
                         UserEvent::HistoryDelete(id)
+                    } else if let Some((left, top, width, height)) = parse_ac_open(msg) {
+                        UserEvent::AcOpen {
+                            left,
+                            top,
+                            width,
+                            height,
+                        }
                     } else if let Some(engine) = msg.strip_prefix("setting:search_engine:") {
                         UserEvent::SetSearchEngine(engine.to_string())
+                    } else if let Some(enabled) = msg.strip_prefix("setting:search_autocomplete:") {
+                        UserEvent::SetSearchAutocomplete(enabled != "false")
                     } else if let Some(sp) = msg.strip_prefix("setting:startpage:") {
                         UserEvent::SetStartpage(sp.to_string())
                     } else {
@@ -674,6 +948,7 @@ fn main() -> wry::Result<()> {
                             "sidebar:toggle" => UserEvent::ToggleSidebar,
                             "history:close" => UserEvent::CloseHistory,
                             "history:clear" => UserEvent::HistoryClear,
+                            "ac:close" => UserEvent::AcClose,
                             "theme:dark" => UserEvent::SetTheme(true),
                             "theme:light" => UserEvent::SetTheme(false),
                             "win:drag" => UserEvent::WinDrag,
@@ -688,6 +963,74 @@ fn main() -> wry::Result<()> {
             dark_mode,
         ),
     )?;
+
+    let ac_builder = WindowBuilder::new()
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_visible(false)
+        .with_resizable(false)
+        .with_inner_size(LogicalSize::new(400.0, 30.0));
+    #[cfg(target_os = "windows")]
+    let ac_builder = {
+        use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+        ac_builder
+            .with_undecorated_shadow(false)
+            .with_skip_taskbar(true)
+            .with_owner_window(window.hwnd())
+    };
+    #[cfg(not(target_os = "windows"))]
+    let ac_builder = ac_builder.with_always_on_top(true);
+    let ac_window = ac_builder
+        .build(&event_loop)
+        .expect("failed to create autocomplete window");
+    #[cfg(target_os = "windows")]
+    disable_window_transitions(&ac_window);
+
+    let ac_ipc_proxy = proxy.clone();
+    let ac_wv_builder = configure_chrome_webview(
+        WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_transparent(true)
+            .with_html(AUTOCOMPLETE_HTML)
+            .with_initialization_script(KEYBIND_SCRIPT)
+            .with_ipc_handler(move |req| {
+                let msg = req.body();
+                let event = if let Some(ev) = parse_shared_ipc(msg) {
+                    ev
+                } else if let Some(target) = msg.strip_prefix("nav:") {
+                    UserEvent::Navigate(target.to_string())
+                } else if let Some(query) = msg.strip_prefix("ac:query:") {
+                    UserEvent::AcQuery(query.to_string())
+                } else if let Some(url) = msg.strip_prefix("ac:select:") {
+                    UserEvent::AcSelect(url.to_string())
+                } else if msg == "ac:blur" {
+                    UserEvent::AcBlur
+                } else if msg == "ac:close" {
+                    UserEvent::AcClose
+                } else {
+                    return;
+                };
+                let _ = ac_ipc_proxy.send_event(event);
+            }),
+        dark_mode,
+    );
+    #[cfg(target_os = "linux")]
+    let ac_webview = {
+        use gtk::prelude::*;
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = ac_window.default_vbox().expect("missing default gtk vbox");
+        let fixed = gtk::Fixed::new();
+        fixed.show_all();
+        vbox.pack_start(&fixed, true, true, 0);
+        ac_wv_builder.build_gtk(&fixed)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let ac_webview = ac_wv_builder.build(&ac_window)?;
+
+    let mut ac_anchor: Option<(f64, f64, f64, f64)> = None;
+    let mut ac_opened_at: Option<Instant> = None;
+    let mut ac_history_results: Vec<HistoryEntry> = Vec::new();
+    let mut ac_query_seq: u64 = 0;
 
     sync_tab_visibility(
         &mut tabs,
@@ -705,16 +1048,26 @@ fn main() -> wry::Result<()> {
 
         match event {
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
-            } => {
+            } if window_id == window.id() => {
                 persist_window_state(&db, &window, normal_size);
                 *control_flow = ControlFlow::Exit;
             }
             Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Moved(_),
+                ..
+            } if window_id == window.id() => {
+                close_autocomplete(&ac_window, &mut ac_anchor);
+            }
+            Event::WindowEvent {
+                window_id,
                 event: WindowEvent::Resized(size),
                 ..
-            } => {
+            } if window_id == window.id() => {
+                close_autocomplete(&ac_window, &mut ac_anchor);
                 let logical: LogicalSize<f64> = size.to_logical(window.scale_factor());
                 if !window.is_maximized()
                     && !window.is_minimized()
@@ -740,9 +1093,9 @@ fn main() -> wry::Result<()> {
             Event::UserEvent(user_event) => match user_event {
                 UserEvent::ToolbarReady => {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
-                    apply_theme(dark_mode, &toolbar, &tabs, &window);
+                    apply_theme(dark_mode, &toolbar, &ac_webview, &tabs, &window);
                     let _ = toolbar.evaluate_script(&format!(
-                        "window.setPrefs({},{})",
+                        "window.setPrefs({},{},{search_autocomplete})",
                         json_string(&search_engine),
                         json_string(&startpage),
                     ));
@@ -751,12 +1104,17 @@ fn main() -> wry::Result<()> {
                     sync_history(&toolbar, &db, &history_query, history_open, size.width);
                 }
                 UserEvent::Navigate(raw) => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
+                    if raw.trim().is_empty() {
+                        return;
+                    }
                     let url = normalize_url_with(&raw, &search_engine, &startpage);
                     if let Some(tab) = tabs.iter_mut().find(|t| t.id == active_id) {
                         tab.url = url.clone();
                         let _ = db.update_tab_url(active_id, &url);
                         if let Some(wv) = &tab.webview {
                             let _ = wv.load_url(&url);
+                            let _ = wv.focus();
                         }
                     }
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
@@ -777,6 +1135,7 @@ fn main() -> wry::Result<()> {
                     }
                 }
                 UserEvent::NewTab(url_opt) => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
                     let focus_url = url_opt.is_none();
                     let target_url = url_opt.as_deref().unwrap_or(&startpage);
                     if let Ok(rec) = db.create_tab(target_url, "", true) {
@@ -804,12 +1163,12 @@ fn main() -> wry::Result<()> {
                         );
                         sync_toolbar(&toolbar, &tabs, active_id, &window);
                         if focus_url {
-                            let _ = toolbar.focus();
                             let _ = toolbar.evaluate_script("window.focusUrl()");
                         }
                     }
                 }
                 UserEvent::SelectTab(id) => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
                     if id != active_id && tabs.iter().any(|t| t.id == id) {
                         active_id = id;
                         let _ = db.set_active_tab(id);
@@ -860,7 +1219,6 @@ fn main() -> wry::Result<()> {
                     }
                 }
                 UserEvent::FocusUrl => {
-                    let _ = toolbar.focus();
                     let _ = toolbar.evaluate_script("window.focusUrl()");
                 }
                 UserEvent::CloseTab(_) | UserEvent::CloseActiveTab => {
@@ -935,6 +1293,7 @@ fn main() -> wry::Result<()> {
                     sync_toolbar(&toolbar, &tabs, active_id, &window);
                 }
                 UserEvent::ToggleHistory | UserEvent::ToggleSidebar | UserEvent::CloseHistory => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
                     let was_open = history_open;
                     let open_history_tab = matches!(user_event, UserEvent::ToggleHistory) && !was_open;
                     history_open = match user_event {
@@ -963,7 +1322,7 @@ fn main() -> wry::Result<()> {
                     let changed = dark_mode != is_dark;
                     dark_mode = is_dark;
                     let _ = db.set_setting("theme", if dark_mode { "dark" } else { "light" });
-                    apply_theme(dark_mode, &toolbar, &tabs, &window);
+                    apply_theme(dark_mode, &toolbar, &ac_webview, &tabs, &window);
                     if changed {
                         for tab in &tabs {
                             if let Some(wv) = &tab.webview {
@@ -975,6 +1334,13 @@ fn main() -> wry::Result<()> {
                 UserEvent::SetSearchEngine(engine) => {
                     search_engine = normalize_search_engine(&engine).to_string();
                     let _ = db.set_setting("search_engine", &search_engine);
+                }
+                UserEvent::SetSearchAutocomplete(enabled) => {
+                    search_autocomplete = enabled;
+                    let _ = db.set_setting(
+                        "search_autocomplete",
+                        if search_autocomplete { "true" } else { "false" },
+                    );
                 }
                 UserEvent::SetStartpage(sp) => {
                     startpage = normalize_startpage(&sp).to_string();
@@ -1014,10 +1380,113 @@ fn main() -> wry::Result<()> {
                         sync_history(&toolbar, &db, &history_query, history_open, size.width);
                     }
                 }
+                UserEvent::AcOpen {
+                    left,
+                    top,
+                    width,
+                    height,
+                } => {
+                    if let Ok(inner_pos) = window.inner_position() {
+                        let origin = inner_pos.to_logical::<f64>(window.scale_factor());
+                        let entries = db
+                            .search_history_unique("", AUTOCOMPLETE_LIMIT)
+                            .unwrap_or_default();
+                        ac_query_seq = ac_query_seq.wrapping_add(1);
+                        let total_h = omnibox_height(height, entries.len());
+                        ac_anchor = Some((left, top, width, height));
+                        ac_opened_at = Some(Instant::now());
+                        ac_window.set_outer_position(LogicalPosition::new(
+                            origin.x + left,
+                            origin.y + top,
+                        ));
+                        ac_window.set_inner_size(LogicalSize::new(width, total_h));
+                        let current_url = tabs
+                            .iter()
+                            .find(|t| t.id == active_id)
+                            .map(|t| t.url.as_str())
+                            .unwrap_or("");
+                        ac_window.set_visible(true);
+                        ac_window.set_focus();
+                        let _ = ac_webview.focus();
+                        let _ = ac_webview.evaluate_script(&format!(
+                            "window.openOmnibox({}, {}, {})",
+                            json_string(current_url),
+                            height,
+                            ac_results_json(&entries, &[])
+                        ));
+                        ac_history_results = entries;
+                    }
+                }
+                UserEvent::AcQuery(query) => {
+                    if let Some((_, _, width, height)) = ac_anchor {
+                        ac_query_seq = ac_query_seq.wrapping_add(1);
+                        let seq = ac_query_seq;
+                        ac_history_results = db
+                            .search_history_unique(&query, AUTOCOMPLETE_LIMIT)
+                            .unwrap_or_default();
+                        ac_window.set_inner_size(LogicalSize::new(
+                            width,
+                            omnibox_height(height, ac_history_results.len()),
+                        ));
+                        let _ = ac_webview.evaluate_script(&format!(
+                            "window.setResults({})",
+                            ac_results_json(&ac_history_results, &[])
+                        ));
+                        if search_autocomplete && should_fetch_suggestions(&query) {
+                            let engine = search_engine.clone();
+                            let q = query.clone();
+                            let sug_proxy = proxy.clone();
+                            std::thread::spawn(move || {
+                                let suggestions = fetch_search_suggestions(&engine, &q);
+                                let _ = sug_proxy.send_event(UserEvent::AcSearchResults {
+                                    seq,
+                                    suggestions,
+                                });
+                            });
+                        }
+                    }
+                }
+                UserEvent::AcSearchResults { seq, suggestions } => {
+                    if search_autocomplete && seq == ac_query_seq {
+                        if let Some((_, _, width, height)) = ac_anchor {
+                            let count = ac_items_count(ac_history_results.len(), suggestions.len());
+                            ac_window.set_inner_size(LogicalSize::new(
+                                width,
+                                omnibox_height(height, count),
+                            ));
+                            let _ = ac_webview.evaluate_script(&format!(
+                                "window.setResults({})",
+                                ac_results_json(&ac_history_results, &suggestions)
+                            ));
+                        }
+                    }
+                }
+                UserEvent::AcSelect(url) => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
+                    if let Some(tab) = tabs.iter_mut().find(|t| t.id == active_id) {
+                        tab.url = url.clone();
+                        let _ = db.update_tab_url(active_id, &url);
+                        if let Some(wv) = &tab.webview {
+                            let _ = wv.load_url(&url);
+                            let _ = wv.focus();
+                        }
+                    }
+                    sync_toolbar(&toolbar, &tabs, active_id, &window);
+                }
+                UserEvent::AcBlur => {
+                    if ac_opened_at.is_some_and(|t| t.elapsed() >= Duration::from_millis(300)) {
+                        close_autocomplete(&ac_window, &mut ac_anchor);
+                    }
+                }
+                UserEvent::AcClose => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
+                }
                 UserEvent::WinDrag => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
                     let _ = window.drag_window();
                 }
                 UserEvent::WinMinimize => {
+                    close_autocomplete(&ac_window, &mut ac_anchor);
                     window.set_minimized(true);
                     persist_window_state(&db, &window, normal_size);
                 }
@@ -1068,9 +1537,10 @@ fn main() -> wry::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        TabState, content_bounds, cycle_tab_id, history_json, history_panel_width,
-        is_recordable_url, json_string, normalize_url, parse_shared_ipc, resolve_tab_slot,
-        toolbar_bounds, UserEvent,
+        TabState, ac_results_json, content_bounds, cycle_tab_id, history_json,
+        history_panel_width, is_recordable_url, json_string, normalize_url, omnibox_height,
+        parse_ac_open, parse_opensearch_suggestions, parse_shared_ipc, resolve_tab_slot,
+        should_fetch_suggestions, toolbar_bounds, UserEvent,
     };
     use crate::db::HistoryEntry;
     use tao::dpi::LogicalSize;
@@ -1168,5 +1638,51 @@ mod tests {
         assert_eq!(resolve_tab_slot(&tabs, 2), Some(20));
         assert_eq!(resolve_tab_slot(&tabs, 9), Some(30));
         assert_eq!(resolve_tab_slot(&tabs, 5), None);
+    }
+
+    #[test]
+    fn parses_autocomplete_open_and_omnibox_height() {
+        assert_eq!(
+            parse_ac_open("ac:open:120.5,42.0,640.25,30.0"),
+            Some((120.5, 42.0, 640.25, 30.0))
+        );
+        assert_eq!(
+            parse_ac_open("ac:open:10,20,50,12"),
+            Some((10.0, 20.0, 120.0, 24.0))
+        );
+        assert_eq!(parse_ac_open("ac:open:bad"), None);
+
+        assert_eq!(omnibox_height(30.0, 0), 30.0);
+        assert_eq!(omnibox_height(30.0, 3), 159.0);
+        assert_eq!(omnibox_height(30.0, 20), 359.0);
+    }
+
+    #[test]
+    fn parses_opensearch_suggestions_and_merges_results() {
+        let raw = r#"["rust \"q\"",["rust lang","rust\\book","rust lang","rust \u003c3"]] "#;
+        assert_eq!(
+            parse_opensearch_suggestions(raw),
+            vec![
+                "rust lang".to_string(),
+                "rust\\book".to_string(),
+                "rust <3".to_string(),
+            ]
+        );
+        assert!(parse_opensearch_suggestions("not json").is_empty());
+        assert!(!should_fetch_suggestions(""));
+        assert!(!should_fetch_suggestions("https://example.com"));
+        assert!(should_fetch_suggestions("rust wry"));
+
+        let hist = vec![HistoryEntry {
+            id: 1,
+            url: "https://rust-lang.org".into(),
+            title: "Rust".into(),
+            visited_at: 100,
+        }];
+        let merged = ac_results_json(&hist, &["rust lang".into()]);
+        assert_eq!(
+            merged,
+            "[{\"kind\":\"history\",\"url\":\"https://rust-lang.org\",\"title\":\"Rust\"},{\"kind\":\"search\",\"url\":\"rust lang\",\"title\":\"rust lang\"}]"
+        );
     }
 }
