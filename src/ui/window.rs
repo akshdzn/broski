@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, HeaderBar,
-    Orientation, ProgressBar, Separator, Stack, gdk, gio,
+    Orientation, ProgressBar, Stack, gdk, gio,
 };
 use webkit6::Settings as WebKitSettings;
 use webkit6::prelude::*;
@@ -16,20 +16,31 @@ use crate::db::models::AppSettings;
 use crate::ui::side_panel::SidePanel;
 
 const SAFARI_CSS: &str = "
+headerbar {
+    background-color: @window_bg_color;
+    background-image: none;
+    box-shadow: none;
+    border-bottom: none;
+}
 .tab-strip-row {
-    padding: 0 6px;
-    background-color: alpha(@window_fg_color, 0.05);
-    border-bottom: 1px solid alpha(@window_fg_color, 0.12);
+    padding: 0 6px 4px 6px;
+    background-color: @window_bg_color;
+    border: none;
 }
 .browser-tab {
     padding: 2px 6px;
-    border-radius: 0;
-    background-color: transparent;
-    border-right: 1px solid alpha(@window_fg_color, 0.08);
+    border-radius: 6px;
+    background-color: @window_bg_color;
+    border: none;
+    opacity: 0.65;
 }
 .browser-tab.active-tab {
     background-color: @window_bg_color;
     font-weight: bold;
+    opacity: 1.0;
+}
+.browser-tab:last-child .tab-sep {
+    opacity: 0;
 }
 .tab-title-btn,
 .tab-title-btn:hover,
@@ -39,9 +50,11 @@ const SAFARI_CSS: &str = "
     background-color: transparent;
     box-shadow: none;
     outline: none;
+    border: none;
 }
 .side-panel {
     background-color: @window_bg_color;
+    border: none;
 }
 ";
 
@@ -96,17 +109,12 @@ impl BrowserWindow {
         let reload_btn = Button::from_icon_name("view-refresh-symbolic");
         reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
 
-        let history_btn = Button::from_icon_name("document-open-recent-symbolic");
-        history_btn.set_tooltip_text(Some("History Sidebar (Ctrl+H)"));
-
-        let settings_btn = Button::from_icon_name("emblem-system-symbolic");
-        settings_btn.set_tooltip_text(Some("Settings Sidebar (Ctrl+,)"));
+        let sidebar_btn = Button::from_icon_name("open-menu-symbolic");
+        sidebar_btn.set_tooltip_text(Some("Toggle Sidebar (History & Settings)"));
 
         header_bar.pack_start(&back_btn);
         header_bar.pack_start(&forward_btn);
         header_bar.pack_start(&reload_btn);
-        header_bar.pack_start(&history_btn);
-        header_bar.pack_start(&settings_btn);
 
         // Centered, non-full-width search/URL bar
         let url_entry = Entry::new();
@@ -115,6 +123,8 @@ impl BrowserWindow {
         url_entry.set_hexpand(false);
         url_entry.set_placeholder_text(Some("Search or enter website name"));
         header_bar.set_title_widget(Some(&url_entry));
+
+        header_bar.pack_end(&sidebar_btn);
 
         window.set_titlebar(Some(&header_bar));
 
@@ -137,11 +147,7 @@ impl BrowserWindow {
         let progress_bar = ProgressBar::new();
         progress_bar.set_visible(false);
 
-        // 4. Main content area: [ Integrated Side Panel | WebView Stack ]
-        let content_row = GtkBox::new(Orientation::Horizontal, 0);
-        content_row.set_hexpand(true);
-        content_row.set_vexpand(true);
-
+        // 4. Main content area: resizable Paned [ Integrated Side Panel | WebView Stack ]
         let stack = Stack::new();
         stack.set_hexpand(true);
         stack.set_vexpand(true);
@@ -159,16 +165,11 @@ impl BrowserWindow {
             })
         });
 
-        let panel_sep = Separator::new(Orientation::Vertical);
-        side_panel
-            .container
-            .bind_property("visible", &panel_sep, "visible")
-            .sync_create()
-            .build();
-
-        content_row.append(&side_panel.container);
-        content_row.append(&panel_sep);
+        let content_row = GtkBox::new(Orientation::Horizontal, 0);
+        content_row.set_hexpand(true);
+        content_row.set_vexpand(true);
         content_row.append(&stack);
+        content_row.append(&side_panel.revealer);
 
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.append(&tab_bar_row);
@@ -200,7 +201,7 @@ impl BrowserWindow {
             *open_url_cb.borrow_mut() = Some(Rc::new(move |url| b.open_tab(url)));
         }
 
-        browser.wire_controls(new_tab_btn, history_btn, settings_btn);
+        browser.wire_controls(new_tab_btn, sidebar_btn);
         browser.register_actions();
 
         let homepage = browser.app_settings.borrow().homepage.clone();
@@ -224,7 +225,7 @@ impl BrowserWindow {
         }
     }
 
-    fn wire_controls(&self, new_tab_btn: Button, history_btn: Button, settings_btn: Button) {
+    fn wire_controls(&self, new_tab_btn: Button, sidebar_btn: Button) {
         {
             let b = self.clone();
             new_tab_btn.connect_clicked(move |_| {
@@ -282,12 +283,7 @@ impl BrowserWindow {
 
         {
             let sp = self.side_panel.clone();
-            history_btn.connect_clicked(move |_| sp.toggle_page("history"));
-        }
-
-        {
-            let sp = self.side_panel.clone();
-            settings_btn.connect_clicked(move |_| sp.toggle_page("settings"));
+            sidebar_btn.connect_clicked(move |_| sp.toggle());
         }
     }
 

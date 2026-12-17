@@ -1,11 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Entry, Grid, Label, ListBox, ListBoxRow, Orientation,
-    PolicyType, ScrolledWindow, SearchEntry, SelectionMode, Separator, Stack, StackSwitcher,
-    Switch, glib, pango,
+    Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, Label, ListBox, ListBoxRow,
+    Orientation, Overflow, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow,
+    SearchEntry, SelectionMode, Stack, StackSwitcher, Switch, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
@@ -14,7 +14,7 @@ use crate::db::models::AppSettings;
 
 #[derive(Clone)]
 pub struct SidePanel {
-    pub container: GtkBox,
+    pub revealer: Revealer,
     stack: Stack,
     refresh_history: Rc<dyn Fn()>,
 }
@@ -27,9 +27,52 @@ impl SidePanel {
         on_open_url: Rc<dyn Fn(&str)>,
     ) -> Self {
         let container = GtkBox::new(Orientation::Vertical, 0);
-        container.set_size_request(320, -1);
+        container.set_size_request(220, -1);
+        container.set_hexpand(false);
         container.add_css_class("side-panel");
-        container.set_visible(false);
+
+        // Left-edge drag handle for resizing the sidebar
+        let resize_handle = GtkBox::new(Orientation::Vertical, 0);
+        resize_handle.set_size_request(5, -1);
+        resize_handle.set_cursor_from_name(Some("col-resize"));
+
+        let drag = GestureDrag::new();
+        let start_width = Rc::new(Cell::new(220));
+        {
+            let container = container.clone();
+            let start_width = start_width.clone();
+            drag.connect_drag_begin(move |_, _, _| {
+                start_width.set(container.width().max(180));
+            });
+        }
+        {
+            let container = container.clone();
+            drag.connect_drag_update(move |_, offset_x, _| {
+                let new_width = (start_width.get() - offset_x as i32).clamp(180, 500);
+                container.set_size_request(new_width, -1);
+            });
+        }
+        resize_handle.add_controller(drag);
+
+        let wrapper = GtkBox::new(Orientation::Horizontal, 0);
+        wrapper.set_overflow(Overflow::Hidden);
+        wrapper.set_hexpand(false);
+        wrapper.append(&resize_handle);
+        wrapper.append(&container);
+
+        let revealer = Revealer::new();
+        revealer.set_transition_type(RevealerTransitionType::SlideLeft);
+        revealer.set_transition_duration(220);
+        revealer.set_hexpand(false);
+        revealer.set_reveal_child(false);
+        revealer.set_visible(false);
+        revealer.set_child(Some(&wrapper));
+
+        revealer.connect_child_revealed_notify(|r| {
+            if !r.reveals_child() && !r.is_child_revealed() {
+                r.set_visible(false);
+            }
+        });
 
         let stack = Stack::new();
         stack.set_vexpand(true);
@@ -53,14 +96,13 @@ impl SidePanel {
         header.append(&close_btn);
 
         container.append(&header);
-        container.append(&Separator::new(Orientation::Horizontal));
         container.append(&stack);
 
         {
-            let container_weak = container.downgrade();
+            let revealer_weak = revealer.downgrade();
             close_btn.connect_clicked(move |_| {
-                if let Some(c) = container_weak.upgrade() {
-                    c.set_visible(false);
+                if let Some(r) = revealer_weak.upgrade() {
+                    r.set_reveal_child(false);
                 }
             });
         }
@@ -84,23 +126,35 @@ impl SidePanel {
         }
 
         Self {
-            container,
+            revealer,
             stack,
             refresh_history,
         }
     }
 
+    pub fn toggle(&self) {
+        let next_visible = !self.revealer.reveals_child();
+        if next_visible {
+            if self.stack.visible_child_name().as_deref() == Some("history") {
+                (self.refresh_history)();
+            }
+            self.revealer.set_visible(true);
+        }
+        self.revealer.set_reveal_child(next_visible);
+    }
+
     pub fn toggle_page(&self, page_name: &str) {
-        let is_visible = self.container.is_visible();
+        let is_visible = self.revealer.reveals_child();
         let current = self.stack.visible_child_name();
         if is_visible && current.as_deref() == Some(page_name) {
-            self.container.set_visible(false);
+            self.revealer.set_reveal_child(false);
         } else {
             self.stack.set_visible_child_name(page_name);
             if page_name == "history" {
                 (self.refresh_history)();
             }
-            self.container.set_visible(true);
+            self.revealer.set_visible(true);
+            self.revealer.set_reveal_child(true);
         }
     }
 
@@ -116,7 +170,8 @@ impl SidePanel {
 
         let top_bar = GtkBox::new(Orientation::Horizontal, 6);
         let search_entry = SearchEntry::new();
-        search_entry.set_placeholder_text(Some("Search history..."));
+        search_entry.set_placeholder_text(Some("Search..."));
+        search_entry.set_width_chars(8);
         search_entry.set_hexpand(true);
 
         let clear_btn = Button::with_label("Clear");
@@ -247,6 +302,23 @@ impl SidePanel {
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
     ) -> GtkBox {
+        const HOMEPAGE_OPTIONS: &[(&str, &str)] = &[
+            ("DuckDuckGo", "https://duckduckgo.com"),
+            ("Google", "https://www.google.com"),
+            ("Brave Search", "https://search.brave.com"),
+            ("Bing", "https://www.bing.com"),
+            ("Wikipedia", "https://en.wikipedia.org"),
+            ("Blank Page", "about:blank"),
+        ];
+
+        const SEARCH_OPTIONS: &[(&str, &str)] = &[
+            ("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+            ("Google", "https://www.google.com/search?q=%s"),
+            ("Brave Search", "https://search.brave.com/search?q=%s"),
+            ("Bing", "https://www.bing.com/search?q=%s"),
+            ("Startpage", "https://www.startpage.com/sp/search?query=%s"),
+        ];
+
         let root = GtkBox::new(Orientation::Vertical, 12);
         root.set_margin_top(12);
         root.set_margin_bottom(12);
@@ -257,13 +329,23 @@ impl SidePanel {
 
         let home_label = Label::new(Some("Homepage"));
         home_label.set_halign(Align::Start);
-        let home_entry = Entry::new();
-        home_entry.set_text(&snapshot.homepage);
+        let home_names: Vec<&str> = HOMEPAGE_OPTIONS.iter().map(|(name, _)| *name).collect();
+        let home_dropdown = DropDown::from_strings(&home_names);
+        let home_idx = HOMEPAGE_OPTIONS
+            .iter()
+            .position(|(_, url)| *url == snapshot.homepage)
+            .unwrap_or(0);
+        home_dropdown.set_selected(home_idx as u32);
 
-        let search_label = Label::new(Some("Search Engine (%s)"));
+        let search_label = Label::new(Some("Search Engine"));
         search_label.set_halign(Align::Start);
-        let search_entry = Entry::new();
-        search_entry.set_text(&snapshot.search_engine);
+        let search_names: Vec<&str> = SEARCH_OPTIONS.iter().map(|(name, _)| *name).collect();
+        let search_dropdown = DropDown::from_strings(&search_names);
+        let search_idx = SEARCH_OPTIONS
+            .iter()
+            .position(|(_, tmpl)| *tmpl == snapshot.search_engine)
+            .unwrap_or(0);
+        search_dropdown.set_selected(search_idx as u32);
 
         let grid = Grid::builder()
             .row_spacing(10)
@@ -297,17 +379,27 @@ impl SidePanel {
         save_btn.add_css_class("suggested-action");
 
         root.append(&home_label);
-        root.append(&home_entry);
+        root.append(&home_dropdown);
         root.append(&search_label);
-        root.append(&search_entry);
+        root.append(&search_dropdown);
         root.append(&grid);
         root.append(&save_btn);
         root.append(&status_label);
 
         save_btn.connect_clicked(move |_| {
+            let h_idx = home_dropdown.selected() as usize;
+            let s_idx = search_dropdown.selected() as usize;
             let updated = AppSettings {
-                homepage: home_entry.text().trim().to_string(),
-                search_engine: search_entry.text().trim().to_string(),
+                homepage: HOMEPAGE_OPTIONS
+                    .get(h_idx)
+                    .unwrap_or(&HOMEPAGE_OPTIONS[0])
+                    .1
+                    .to_string(),
+                search_engine: SEARCH_OPTIONS
+                    .get(s_idx)
+                    .unwrap_or(&SEARCH_OPTIONS[0])
+                    .1
+                    .to_string(),
                 enable_javascript: js_switch.is_active(),
                 enable_developer_extras: dev_switch.is_active(),
             };

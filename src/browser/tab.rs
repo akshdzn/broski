@@ -2,7 +2,9 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, Label, Orientation, pango};
+use gtk4::{
+    Align, Box as GtkBox, Button, EventControllerMotion, Label, Orientation, Separator, pango,
+};
 use webkit6::prelude::*;
 use webkit6::{LoadEvent, Settings as WebKitSettings, WebView};
 
@@ -61,9 +63,34 @@ impl BrowserTab {
         close_btn.set_has_frame(false);
         close_btn.set_valign(Align::Center);
         close_btn.set_tooltip_text(Some("Close Tab (Ctrl+W)"));
+        close_btn.set_opacity(0.0);
+        close_btn.set_can_target(false);
+
+        let sep = Separator::new(Orientation::Vertical);
+        sep.set_margin_top(6);
+        sep.set_margin_bottom(6);
+        sep.add_css_class("tab-sep");
 
         tab_widget.append(&select_btn);
         tab_widget.append(&close_btn);
+        tab_widget.append(&sep);
+
+        let motion = EventControllerMotion::new();
+        {
+            let close_btn = close_btn.clone();
+            motion.connect_enter(move |_, _, _| {
+                close_btn.set_opacity(1.0);
+                close_btn.set_can_target(true);
+            });
+        }
+        {
+            let close_btn = close_btn.clone();
+            motion.connect_leave(move |_| {
+                close_btn.set_opacity(0.0);
+                close_btn.set_can_target(false);
+            });
+        }
+        tab_widget.add_controller(motion);
 
         let on_activate = callbacks.on_activate.clone();
         select_btn.connect_clicked(move |_| {
