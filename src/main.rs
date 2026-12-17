@@ -1,3 +1,39 @@
-fn main() {
-    println!("Hello, world!");
+mod browser;
+mod db;
+mod ui;
+
+use gtk4::Application;
+use gtk4::glib;
+use gtk4::prelude::*;
+
+use db::Database;
+use db::models::AppSettings;
+use ui::window::BrowserWindow;
+
+const APP_ID: &str = "org.broski.Browser";
+
+fn main() -> glib::ExitCode {
+    let app = Application::builder().application_id(APP_ID).build();
+
+    app.set_accels_for_action("win.new-tab", &["<Ctrl>t"]);
+    app.set_accels_for_action("win.close-tab", &["<Ctrl>w"]);
+    app.set_accels_for_action("win.focus-url", &["<Ctrl>l"]);
+    app.set_accels_for_action("win.reload", &["<Ctrl>r", "F5"]);
+    app.set_accels_for_action("win.back", &["<Alt>Left"]);
+    app.set_accels_for_action("win.forward", &["<Alt>Right"]);
+    app.set_accels_for_action("win.history", &["<Ctrl>h"]);
+    app.set_accels_for_action("win.settings", &["<Ctrl>comma"]);
+
+    app.connect_activate(|app| {
+        let db = Database::open_default().expect("Failed to open SQLite database");
+        let settings = db.load_settings().unwrap_or_else(|err| {
+            eprintln!("Failed to load settings, using defaults: {err}");
+            AppSettings::default()
+        });
+
+        let browser = BrowserWindow::new(app, db, settings);
+        browser.present();
+    });
+
+    app.run()
 }

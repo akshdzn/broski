@@ -1,0 +1,185 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{Align, Box as GtkBox, Button, Label, Orientation, pango};
+use webkit6::prelude::*;
+use webkit6::{LoadEvent, Settings as WebKitSettings, WebView};
+
+use crate::db::Database;
+
+/// Callbacks from a `BrowserTab` to the owning `BrowserWindow`.
+pub struct TabCallbacks {
+    pub on_activate: Rc<dyn Fn(u64)>,
+    pub on_close: Rc<dyn Fn(u64)>,
+    pub on_state_changed: Rc<dyn Fn(u64)>,
+    pub on_open_new_tab: Rc<dyn Fn(&str)>,
+}
+
+/// Represents one browser tab: its `WebView`, tab-strip widget, and visit tracking.
+pub struct BrowserTab {
+    pub id: u64,
+    pub stack_name: String,
+    pub web_view: WebView,
+    pub tab_widget: GtkBox,
+    title_label: Label,
+}
+
+impl BrowserTab {
+    pub fn new(
+        id: u64,
+        webkit_settings: &WebKitSettings,
+        db: Database,
+        initial_uri: &str,
+        callbacks: TabCallbacks,
+    ) -> Self {
+        let stack_name = format!("tab-{id}");
+        let web_view = WebView::builder()
+            .settings(webkit_settings)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        // Tab header widget: [ Select Button (Label) | Close Button ]
+        let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
+        tab_widget.add_css_class("browser-tab");
+        tab_widget.set_hexpand(true);
+
+        let title_label = Label::new(Some("New Tab"));
+        title_label.set_ellipsize(pango::EllipsizeMode::End);
+        title_label.set_xalign(0.5);
+        title_label.set_hexpand(true);
+
+        let select_btn = Button::new();
+        select_btn.set_child(Some(&title_label));
+        select_btn.set_has_frame(false);
+        select_btn.set_can_focus(false);
+        select_btn.set_hexpand(true);
+        select_btn.add_css_class("tab-title-btn");
+
+        let close_btn = Button::from_icon_name("window-close-symbolic");
+        close_btn.set_has_frame(false);
+        close_btn.set_valign(Align::Center);
+        close_btn.set_tooltip_text(Some("Close Tab (Ctrl+W)"));
+
+        tab_widget.append(&select_btn);
+        tab_widget.append(&close_btn);
+
+        let on_activate = callbacks.on_activate.clone();
+        select_btn.connect_clicked(move |_| {
+            on_activate(id);
+        });
+
+        let on_close = callbacks.on_close.clone();
+        close_btn.connect_clicked(move |_| {
+            on_close(id);
+        });
+
+        let last_visit_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
+        let last_recorded_uri: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+
+        // Title updates: refresh tab label & update the recorded history row's title.
+        {
+            let title_label = title_label.clone();
+            let db = db.clone();
+            let last_visit_id = last_visit_id.clone();
+            let on_state_changed = callbacks.on_state_changed.clone();
+            web_view.connect_title_notify(move |wv| {
+                let title = wv
+                    .title()
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        wv.uri()
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| "New Tab".to_string())
+                    });
+                title_label.set_text(&title);
+                if let Some(visit_id) = last_visit_id.get()
+                    && let Err(err) = db.update_visit_title(visit_id, &title)
+                {
+                    eprintln!("Failed to update history title: {err}");
+                }
+                on_state_changed(id);
+            });
+        }
+
+        // URI updates: notify window so address bar stays synced.
+        {
+            let on_state_changed = callbacks.on_state_changed.clone();
+            web_view.connect_uri_notify(move |_| {
+                on_state_changed(id);
+            });
+        }
+
+        // Load progress updates: notify window for progress bar.
+        {
+            let on_state_changed = callbacks.on_state_changed.clone();
+            web_view.connect_estimated_load_progress_notify(move |_| {
+                on_state_changed(id);
+            });
+        }
+
+        // Load lifecycle: record chronological history on Committed and refresh nav buttons.
+        {
+            let db = db.clone();
+            let last_visit_id = last_visit_id.clone();
+            let last_recorded_uri = last_recorded_uri.clone();
+            let on_state_changed = callbacks.on_state_changed.clone();
+            web_view.connect_load_changed(move |wv, event| {
+                if event == LoadEvent::Committed
+                    && let Some(uri) = wv.uri()
+                {
+                    let uri_str = uri.as_str();
+                    if !uri_str.is_empty() && uri_str != "about:blank" {
+                        let mut prev = last_recorded_uri.borrow_mut();
+                        if *prev != uri_str {
+                            *prev = uri_str.to_string();
+                            let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
+                            match db.record_visit(uri_str, &title) {
+                                Ok(visit_id) => last_visit_id.set(Some(visit_id)),
+                                Err(err) => eprintln!("Failed to record visit: {err}"),
+                            }
+                        }
+                    }
+                }
+                on_state_changed(id);
+            });
+        }
+
+        // Handle target="_blank" / window.open() by opening a new tab.
+        {
+            let on_open_new_tab = callbacks.on_open_new_tab.clone();
+            web_view.connect_create(move |_, nav_action| {
+                if let Some(req) = nav_action.request()
+                    && let Some(uri) = req.uri()
+                {
+                    on_open_new_tab(uri.as_str());
+                }
+                None
+            });
+        }
+
+        web_view.load_uri(initial_uri);
+
+        Self {
+            id,
+            stack_name,
+            web_view,
+            tab_widget,
+            title_label,
+        }
+    }
+
+    pub fn set_active_style(&self, active: bool) {
+        if active {
+            self.tab_widget.add_css_class("active-tab");
+        } else {
+            self.tab_widget.remove_css_class("active-tab");
+        }
+    }
+
+    pub fn display_title(&self) -> String {
+        self.title_label.text().to_string()
+    }
+}
