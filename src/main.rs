@@ -33,6 +33,7 @@ fn main() -> glib::ExitCode {
 
         let browser = BrowserWindow::new(app, db, settings);
         browser.present();
+        browser.open_homepage();
     });
 
     app.run()

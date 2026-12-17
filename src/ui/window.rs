@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, HeaderBar,
-    Orientation, ProgressBar, Stack, gdk, gio,
+    Orientation, Overflow, ProgressBar, Stack, gdk, gio,
 };
 use webkit6::Settings as WebKitSettings;
 use webkit6::prelude::*;
@@ -15,8 +15,13 @@ use crate::db::Database;
 use crate::db::models::AppSettings;
 use crate::ui::side_panel::{SidePanel, apply_theme};
 
-const SAFARI_CSS: &str = "
+const BROWSER_CSS: &str = "
+window.csd {
+    border-radius: 16px;
+}
 headerbar {
+    border-top-left-radius: 16px;
+    border-top-right-radius: 16px;
     background-color: @window_bg_color;
     background-image: none;
     box-shadow: none;
@@ -55,6 +60,9 @@ headerbar {
 .side-panel {
     background-color: @window_bg_color;
     border: none;
+}
+.webview-stack {
+    border-radius: 8px;
 }
 ";
 
@@ -110,12 +118,16 @@ impl BrowserWindow {
         let reload_btn = Button::from_icon_name("view-refresh-symbolic");
         reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
 
+        let new_tab_btn = Button::from_icon_name("list-add-symbolic");
+        new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
+
         let sidebar_btn = Button::from_icon_name("open-menu-symbolic");
         sidebar_btn.set_tooltip_text(Some("Toggle Sidebar (History & Settings)"));
 
         header_bar.pack_start(&back_btn);
         header_bar.pack_start(&forward_btn);
         header_bar.pack_start(&reload_btn);
+        header_bar.pack_start(&new_tab_btn);
 
         // Centered, non-full-width search/URL bar
         let url_entry = Entry::new();
@@ -137,12 +149,7 @@ impl BrowserWindow {
         tab_strip.set_homogeneous(true);
         tab_strip.set_hexpand(true);
 
-        let new_tab_btn = Button::from_icon_name("list-add-symbolic");
-        new_tab_btn.set_has_frame(false);
-        new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
-
         tab_bar_row.append(&tab_strip);
-        tab_bar_row.append(&new_tab_btn);
 
         // 3. Thin load progress bar
         let progress_bar = ProgressBar::new();
@@ -152,6 +159,12 @@ impl BrowserWindow {
         let stack = Stack::new();
         stack.set_hexpand(true);
         stack.set_vexpand(true);
+        stack.set_overflow(Overflow::Hidden);
+        stack.add_css_class("webview-stack");
+        stack.set_margin_top(8);
+        stack.set_margin_bottom(8);
+        stack.set_margin_start(8);
+        stack.set_margin_end(8);
 
         let app_settings = Rc::new(RefCell::new(initial_settings));
 
@@ -204,19 +217,22 @@ impl BrowserWindow {
 
         browser.wire_controls(new_tab_btn, sidebar_btn);
         browser.register_actions();
-
-        let homepage = browser.app_settings.borrow().homepage.clone();
-        browser.open_tab(&homepage);
         browser
     }
 
     pub fn present(&self) {
         self.window.present();
+        apply_theme(self.app_settings.borrow().theme);
+    }
+
+    pub fn open_homepage(&self) {
+        let homepage = self.app_settings.borrow().homepage.clone();
+        self.open_tab(&homepage);
     }
 
     fn install_css() {
         let provider = CssProvider::new();
-        provider.load_from_string(SAFARI_CSS);
+        provider.load_from_string(BROWSER_CSS);
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
