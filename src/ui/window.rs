@@ -13,7 +13,7 @@ use crate::browser::tab::{BrowserTab, TabCallbacks};
 use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::AppSettings;
-use crate::ui::side_panel::SidePanel;
+use crate::ui::side_panel::{SidePanel, apply_theme};
 
 const SAFARI_CSS: &str = "
 headerbar {
@@ -82,6 +82,7 @@ pub struct BrowserWindow {
 impl BrowserWindow {
     pub fn new(app: &Application, db: Database, initial_settings: AppSettings) -> Self {
         Self::install_css();
+        apply_theme(initial_settings.theme);
 
         let window = ApplicationWindow::builder()
             .application(app)
@@ -215,7 +216,7 @@ impl BrowserWindow {
 
     fn install_css() {
         let provider = CssProvider::new();
-        provider.load_from_data(SAFARI_CSS);
+        provider.load_from_string(SAFARI_CSS);
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,

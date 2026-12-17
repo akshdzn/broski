@@ -6,10 +6,37 @@ pub struct HistoryEntry {
     pub visited_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThemeMode {
+    #[default]
+    Device,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Device => "device",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "light" => Self::Light,
+            "dark" => Self::Dark,
+            _ => Self::Device,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub homepage: String,
     pub search_engine: String,
+    pub theme: ThemeMode,
     pub enable_javascript: bool,
     pub enable_developer_extras: bool,
 }
@@ -19,6 +46,7 @@ impl Default for AppSettings {
         Self {
             homepage: "https://duckduckgo.com".to_string(),
             search_engine: "https://duckduckgo.com/?q=%s".to_string(),
+            theme: ThemeMode::Device,
             enable_javascript: true,
             enable_developer_extras: false,
         }

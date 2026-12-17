@@ -3,14 +3,29 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, Label, ListBox, ListBoxRow,
-    Orientation, Overflow, PolicyType, Revealer, RevealerTransitionType, ScrolledWindow,
-    SearchEntry, SelectionMode, Stack, StackSwitcher, Switch, glib, pango,
+    Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, InterfaceColorScheme, Label,
+    ListBox, ListBoxRow, Orientation, Overflow, PolicyType, Revealer, RevealerTransitionType,
+    ScrolledWindow, SearchEntry, SelectionMode, Stack, StackSwitcher, Switch, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
 use crate::db::Database;
-use crate::db::models::AppSettings;
+use crate::db::models::{AppSettings, ThemeMode};
+
+pub fn apply_theme(theme: ThemeMode) {
+    let Some(gtk_settings) = gtk4::Settings::default() else {
+        return;
+    };
+    match theme {
+        ThemeMode::Device => gtk_settings.reset_property("gtk-interface-color-scheme"),
+        ThemeMode::Light => {
+            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Light);
+        }
+        ThemeMode::Dark => {
+            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Dark);
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SidePanel {
@@ -319,6 +334,12 @@ impl SidePanel {
             ("Startpage", "https://www.startpage.com/sp/search?query=%s"),
         ];
 
+        const THEME_OPTIONS: &[(&str, ThemeMode)] = &[
+            ("Device", ThemeMode::Device),
+            ("Light", ThemeMode::Light),
+            ("Dark", ThemeMode::Dark),
+        ];
+
         let root = GtkBox::new(Orientation::Vertical, 12);
         root.set_margin_top(12);
         root.set_margin_bottom(12);
@@ -347,6 +368,16 @@ impl SidePanel {
             .unwrap_or(0);
         search_dropdown.set_selected(search_idx as u32);
 
+        let theme_label = Label::new(Some("Theme"));
+        theme_label.set_halign(Align::Start);
+        let theme_names: Vec<&str> = THEME_OPTIONS.iter().map(|(name, _)| *name).collect();
+        let theme_dropdown = DropDown::from_strings(&theme_names);
+        let theme_idx = THEME_OPTIONS
+            .iter()
+            .position(|(_, mode)| *mode == snapshot.theme)
+            .unwrap_or(0);
+        theme_dropdown.set_selected(theme_idx as u32);
+
         let grid = Grid::builder()
             .row_spacing(10)
             .column_spacing(12)
@@ -371,51 +402,75 @@ impl SidePanel {
         grid.attach(&dev_label, 0, 1, 1, 1);
         grid.attach(&dev_switch, 1, 1, 1, 1);
 
-        let status_label = Label::new(None);
-        status_label.set_halign(Align::Start);
-        status_label.add_css_class("dim-label");
-
-        let save_btn = Button::with_label("Save Settings");
-        save_btn.add_css_class("suggested-action");
-
         root.append(&home_label);
         root.append(&home_dropdown);
         root.append(&search_label);
         root.append(&search_dropdown);
+        root.append(&theme_label);
+        root.append(&theme_dropdown);
         root.append(&grid);
-        root.append(&save_btn);
-        root.append(&status_label);
 
-        save_btn.connect_clicked(move |_| {
-            let h_idx = home_dropdown.selected() as usize;
-            let s_idx = search_dropdown.selected() as usize;
-            let updated = AppSettings {
-                homepage: HOMEPAGE_OPTIONS
-                    .get(h_idx)
-                    .unwrap_or(&HOMEPAGE_OPTIONS[0])
-                    .1
-                    .to_string(),
-                search_engine: SEARCH_OPTIONS
-                    .get(s_idx)
-                    .unwrap_or(&SEARCH_OPTIONS[0])
-                    .1
-                    .to_string(),
-                enable_javascript: js_switch.is_active(),
-                enable_developer_extras: dev_switch.is_active(),
-            };
+        let apply_and_save: Rc<dyn Fn()> = {
+            let home_dropdown = home_dropdown.clone();
+            let search_dropdown = search_dropdown.clone();
+            let theme_dropdown = theme_dropdown.clone();
+            let js_switch = js_switch.clone();
+            let dev_switch = dev_switch.clone();
+            Rc::new(move || {
+                let h_idx = home_dropdown.selected() as usize;
+                let s_idx = search_dropdown.selected() as usize;
+                let t_idx = theme_dropdown.selected() as usize;
+                let theme = THEME_OPTIONS
+                    .get(t_idx)
+                    .unwrap_or(&THEME_OPTIONS[0])
+                    .1;
+                let updated = AppSettings {
+                    homepage: HOMEPAGE_OPTIONS
+                        .get(h_idx)
+                        .unwrap_or(&HOMEPAGE_OPTIONS[0])
+                        .1
+                        .to_string(),
+                    search_engine: SEARCH_OPTIONS
+                        .get(s_idx)
+                        .unwrap_or(&SEARCH_OPTIONS[0])
+                        .1
+                        .to_string(),
+                    theme,
+                    enable_javascript: js_switch.is_active(),
+                    enable_developer_extras: dev_switch.is_active(),
+                };
 
-            match db.save_settings(&updated) {
-                Ok(()) => status_label.set_text("Settings saved"),
-                Err(err) => {
+                if let Err(err) = db.save_settings(&updated) {
                     eprintln!("Failed to save settings: {err}");
-                    status_label.set_text("Failed to save settings");
                 }
-            }
 
-            webkit_settings.set_enable_javascript(updated.enable_javascript);
-            webkit_settings.set_enable_developer_extras(updated.enable_developer_extras);
-            *current_settings.borrow_mut() = updated;
-        });
+                apply_theme(updated.theme);
+                webkit_settings.set_enable_javascript(updated.enable_javascript);
+                webkit_settings.set_enable_developer_extras(updated.enable_developer_extras);
+                *current_settings.borrow_mut() = updated;
+            })
+        };
+
+        {
+            let apply = apply_and_save.clone();
+            home_dropdown.connect_selected_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save.clone();
+            search_dropdown.connect_selected_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save.clone();
+            theme_dropdown.connect_selected_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save.clone();
+            js_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            dev_switch.connect_active_notify(move |_| apply());
+        }
 
         root
     }
