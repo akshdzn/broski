@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gtk4::glib;
 use rusqlite::{Connection, params};
 
-use models::{AppSettings, HistoryEntry, ThemeMode};
+use models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
 
 #[derive(Clone)]
 pub struct Database {
@@ -161,6 +161,7 @@ impl Database {
                 "homepage" => settings.homepage = value,
                 "search_engine" => settings.search_engine = value,
                 "theme" => settings.theme = ThemeMode::from_str_lossy(&value),
+                "tab_layout" => settings.tab_layout = TabLayoutMode::from_str_lossy(&value),
                 "enable_javascript" => settings.enable_javascript = value == "true",
                 "enable_developer_extras" => settings.enable_developer_extras = value == "true",
                 _ => {}
@@ -176,6 +177,7 @@ impl Database {
             ("homepage", settings.homepage.as_str()),
             ("search_engine", settings.search_engine.as_str()),
             ("theme", settings.theme.as_str()),
+            ("tab_layout", settings.tab_layout.as_str()),
             (
                 "enable_javascript",
                 if settings.enable_javascript {
@@ -246,6 +248,7 @@ mod tests {
             homepage: "https://rust-lang.org".to_string(),
             search_engine: "https://search.brave.com/search?q=%s".to_string(),
             theme: ThemeMode::Dark,
+            tab_layout: TabLayoutMode::Horizontal,
             enable_javascript: false,
             enable_developer_extras: true,
         };

@@ -23,6 +23,7 @@ fn main() -> glib::ExitCode {
     app.set_accels_for_action("win.forward", &["<Alt>Right"]);
     app.set_accels_for_action("win.history", &["<Ctrl>h"]);
     app.set_accels_for_action("win.settings", &["<Ctrl>comma"]);
+    app.set_accels_for_action("win.toggle-tab-sidebar", &["<Ctrl>b"]);
 
     app.connect_activate(|app| {
         let db = Database::open_default().expect("Failed to open SQLite database");
