@@ -119,19 +119,20 @@ impl BrowserTab {
             let last_visit_id = last_visit_id.clone();
             let on_state_changed = callbacks.on_state_changed.clone();
             web_view.connect_title_notify(move |wv| {
-                let title = wv
+                let real_title = wv
                     .title()
                     .map(|s| s.to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| {
-                        wv.uri()
-                            .map(|u| u.to_string())
-                            .unwrap_or_else(|| "New Tab".to_string())
-                    });
-                title_label.set_text(&title);
-                tab_widget.set_tooltip_text(Some(&title));
+                    .filter(|s| !s.is_empty());
+                let display_title = real_title.clone().unwrap_or_else(|| {
+                    wv.uri()
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|| "New Tab".to_string())
+                });
+                title_label.set_text(&display_title);
+                tab_widget.set_tooltip_text(Some(&display_title));
                 if let Some(visit_id) = last_visit_id.get()
-                    && let Err(err) = db.update_visit_title(visit_id, &title)
+                    && let Some(t) = real_title
+                    && let Err(err) = db.update_visit_title(visit_id, &t)
                 {
                     eprintln!("Failed to update history title: {err}");
                 }
@@ -182,13 +183,18 @@ impl BrowserTab {
                         let mut prev = last_recorded_uri.borrow_mut();
                         if *prev != uri_str {
                             *prev = uri_str.to_string();
-                            let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
-                            match db.record_visit(uri_str, &title) {
+                            match db.record_visit(uri_str, "") {
                                 Ok(visit_id) => last_visit_id.set(Some(visit_id)),
                                 Err(err) => eprintln!("Failed to record visit: {err}"),
                             }
                         }
                     }
+                } else if event == LoadEvent::Finished
+                    && let Some(visit_id) = last_visit_id.get()
+                    && let Some(title) = wv.title().map(|t| t.to_string()).filter(|t| !t.is_empty())
+                    && let Err(err) = db.update_visit_title(visit_id, &title)
+                {
+                    eprintln!("Failed to update history title: {err}");
                 }
                 on_state_changed(id);
             });

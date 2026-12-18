@@ -26,7 +26,7 @@ pub fn normalize_input(input: &str, search_engine_template: &str, homepage: &str
     }
 }
 
-fn has_scheme(s: &str) -> bool {
+pub fn has_scheme(s: &str) -> bool {
     let lower = s.to_ascii_lowercase();
     lower.starts_with("http://")
         || lower.starts_with("https://")
@@ -35,7 +35,7 @@ fn has_scheme(s: &str) -> bool {
         || lower.starts_with("data:")
 }
 
-fn percent_encode(input: &str) -> String {
+pub fn percent_encode(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
         match byte {

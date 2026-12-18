@@ -4,13 +4,14 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, InterfaceColorScheme, Label,
-    ListBox, ListBoxRow, Orientation, Overflow, PolicyType, Revealer, RevealerTransitionType,
-    ScrolledWindow, SearchEntry, SelectionMode, Stack, StackSwitcher, Switch, glib, pango,
+    ListItem, ListView, NoSelection, Orientation, Overflow, PolicyType, Revealer,
+    RevealerTransitionType, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack,
+    StackSwitcher, Switch, gio, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
 use crate::db::Database;
-use crate::db::models::{AppSettings, TabLayoutMode, ThemeMode};
+use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
 
 pub fn apply_theme(theme: ThemeMode) {
     let Some(gtk_settings) = gtk4::Settings::default() else {
@@ -194,24 +195,163 @@ impl SidePanel {
         top_bar.append(&clear_btn);
         root.append(&top_bar);
 
-        let list_box = ListBox::new();
-        list_box.set_selection_mode(SelectionMode::None);
+        let store = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let selection = NoSelection::new(Some(store.clone()));
+        let factory = SignalListItemFactory::new();
+
+        factory.connect_setup(|_, obj| {
+            let Some(list_item) = obj.downcast_ref::<ListItem>() else {
+                return;
+            };
+
+            let wrapper = GtkBox::new(Orientation::Vertical, 0);
+
+            // 1. Date header
+            let date_lbl = Label::new(None);
+            date_lbl.set_halign(Align::Center);
+            date_lbl.set_xalign(0.5);
+            date_lbl.add_css_class("history-date-header");
+            date_lbl.set_visible(false);
+
+            // 2. Vertical time-gap line (> 1h apart)
+            let gap_box = GtkBox::new(Orientation::Vertical, 0);
+            gap_box.set_halign(Align::Center);
+            gap_box.add_css_class("history-time-gap");
+            let gap_line = GtkBox::new(Orientation::Vertical, 0);
+            gap_line.set_size_request(2, 16);
+            gap_line.set_halign(Align::Center);
+            gap_line.add_css_class("history-time-gap-line");
+            gap_box.append(&gap_line);
+            gap_box.set_visible(false);
+
+            // 3. History card
+            let card_box = GtkBox::new(Orientation::Vertical, 4);
+            card_box.add_css_class("history-card");
+
+            let title_lbl = Label::new(None);
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            title_lbl.add_css_class("history-card-title");
+
+            let meta_box = GtkBox::new(Orientation::Horizontal, 8);
+            let url_lbl = Label::new(None);
+            url_lbl.set_xalign(0.0);
+            url_lbl.set_hexpand(true);
+            url_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            url_lbl.add_css_class("dim-label");
+            url_lbl.add_css_class("history-card-url");
+
+            let time_lbl = Label::new(None);
+            time_lbl.add_css_class("dim-label");
+            time_lbl.add_css_class("history-card-time");
+
+            meta_box.append(&url_lbl);
+            meta_box.append(&time_lbl);
+            card_box.append(&title_lbl);
+            card_box.append(&meta_box);
+            card_box.set_visible(false);
+
+            // 4. Empty state label
+            let empty_lbl = Label::new(Some("No history entries"));
+            empty_lbl.set_halign(Align::Center);
+            empty_lbl.set_margin_top(24);
+            empty_lbl.set_margin_bottom(24);
+            empty_lbl.add_css_class("dim-label");
+            empty_lbl.set_visible(false);
+
+            wrapper.append(&date_lbl);
+            wrapper.append(&gap_box);
+            wrapper.append(&card_box);
+            wrapper.append(&empty_lbl);
+            list_item.set_child(Some(&wrapper));
+        });
+
+        factory.connect_bind(|_, obj| {
+            let Some(list_item) = obj.downcast_ref::<ListItem>() else {
+                return;
+            };
+            let Some(boxed) = list_item
+                .item()
+                .and_then(|i| i.downcast::<glib::BoxedAnyObject>().ok())
+            else {
+                return;
+            };
+            let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
+                return;
+            };
+
+            let date_lbl = wrapper.first_child().and_downcast::<Label>().unwrap();
+            let gap_box = date_lbl.next_sibling().and_downcast::<GtkBox>().unwrap();
+            let card_box = gap_box.next_sibling().and_downcast::<GtkBox>().unwrap();
+            let empty_lbl = card_box.next_sibling().and_downcast::<Label>().unwrap();
+
+            date_lbl.set_visible(false);
+            gap_box.set_visible(false);
+            card_box.set_visible(false);
+            empty_lbl.set_visible(false);
+
+            let item = boxed.borrow::<HistoryTimelineItem>();
+            match &*item {
+                HistoryTimelineItem::DateHeader(label) => {
+                    date_lbl.set_text(label);
+                    date_lbl.set_visible(true);
+                    list_item.set_activatable(false);
+                    list_item.set_selectable(false);
+                }
+                HistoryTimelineItem::TimeGap => {
+                    gap_box.set_visible(true);
+                    list_item.set_activatable(false);
+                    list_item.set_selectable(false);
+                }
+                HistoryTimelineItem::Entry(entry) => {
+                    let title_lbl = card_box.first_child().and_downcast::<Label>().unwrap();
+                    let meta_box = title_lbl.next_sibling().and_downcast::<GtkBox>().unwrap();
+                    let url_lbl = meta_box.first_child().and_downcast::<Label>().unwrap();
+                    let time_lbl = url_lbl.next_sibling().and_downcast::<Label>().unwrap();
+
+                    let display_title = if entry.title.is_empty() {
+                        entry.url.as_str()
+                    } else {
+                        entry.title.as_str()
+                    };
+                    title_lbl.set_text(display_title);
+                    url_lbl.set_text(&entry.url);
+
+                    let time_str = glib::DateTime::from_unix_local(entry.visited_at)
+                        .and_then(|dt| dt.format("%H:%M"))
+                        .map(|s| s.to_string())
+                        .unwrap_or_default();
+                    time_lbl.set_text(&time_str);
+
+                    card_box.set_visible(true);
+                    list_item.set_activatable(true);
+                    list_item.set_selectable(false);
+                }
+                HistoryTimelineItem::Empty => {
+                    empty_lbl.set_visible(true);
+                    list_item.set_activatable(false);
+                    list_item.set_selectable(false);
+                }
+            }
+        });
+
+        let list_view = ListView::new(Some(selection), Some(factory));
+        list_view.set_single_click_activate(true);
+        list_view.add_css_class("history-list");
 
         let scrolled = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vexpand(true)
-            .child(&list_box)
+            .child(&list_view)
             .build();
         root.append(&scrolled);
 
         let populate = {
             let db = db.clone();
-            let list_box = list_box.clone();
+            let store = store.clone();
             Rc::new(move |query: &str| {
-                while let Some(child) = list_box.first_child() {
-                    list_box.remove(&child);
-                }
-                let entries = match db.search_history(query, 200) {
+                store.remove_all();
+                let entries = match db.search_history(query, 500) {
                     Ok(e) => e,
                     Err(err) => {
                         eprintln!("Failed to query history: {err}");
@@ -219,56 +359,10 @@ impl SidePanel {
                     }
                 };
 
-                if entries.is_empty() {
-                    let empty_label = Label::new(Some("No history entries"));
-                    empty_label.set_margin_top(24);
-                    empty_label.set_margin_bottom(24);
-                    empty_label.add_css_class("dim-label");
-                    list_box.append(&empty_label);
-                    return;
-                }
-
-                for entry in entries {
-                    let row_box = GtkBox::new(Orientation::Vertical, 2);
-                    row_box.set_margin_top(6);
-                    row_box.set_margin_bottom(6);
-                    row_box.set_margin_start(6);
-                    row_box.set_margin_end(6);
-
-                    let display_title = if entry.title.is_empty() {
-                        entry.url.clone()
-                    } else {
-                        entry.title.clone()
-                    };
-                    let title_lbl = Label::new(Some(&display_title));
-                    title_lbl.set_xalign(0.0);
-                    title_lbl.set_ellipsize(pango::EllipsizeMode::End);
-
-                    let meta_box = GtkBox::new(Orientation::Horizontal, 8);
-                    let url_lbl = Label::new(Some(&entry.url));
-                    url_lbl.set_xalign(0.0);
-                    url_lbl.set_hexpand(true);
-                    url_lbl.set_ellipsize(pango::EllipsizeMode::End);
-                    url_lbl.add_css_class("dim-label");
-
-                    let time_str = glib::DateTime::from_unix_local(entry.visited_at)
-                        .and_then(|dt| dt.format("%H:%M"))
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    let time_lbl = Label::new(Some(&time_str));
-                    time_lbl.add_css_class("dim-label");
-
-                    meta_box.append(&url_lbl);
-                    meta_box.append(&time_lbl);
-
-                    row_box.append(&title_lbl);
-                    row_box.append(&meta_box);
-
-                    let row = ListBoxRow::new();
-                    row.set_child(Some(&row_box));
-                    row.set_widget_name(&entry.url);
-                    list_box.append(&row);
-                }
+                let items = build_history_timeline_items(entries);
+                let objects: Vec<glib::BoxedAnyObject> =
+                    items.into_iter().map(glib::BoxedAnyObject::new).collect();
+                store.extend_from_slice(&objects);
             })
         };
 
@@ -293,12 +387,19 @@ impl SidePanel {
             });
         }
 
-        list_box.connect_row_activated(move |_, row| {
-            let url = row.widget_name();
-            if !url.is_empty() {
-                on_open_url(url.as_str());
-            }
-        });
+        {
+            let store = store.clone();
+            list_view.connect_activate(move |_, pos| {
+                if let Some(obj) = store.item(pos)
+                    && let Ok(boxed) = obj.downcast::<glib::BoxedAnyObject>()
+                {
+                    let item = boxed.borrow::<HistoryTimelineItem>();
+                    if let HistoryTimelineItem::Entry(entry) = &*item {
+                        on_open_url(&entry.url);
+                    }
+                }
+            });
+        }
 
         let refresh: Rc<dyn Fn()> = {
             let populate = populate;
@@ -406,10 +507,19 @@ impl SidePanel {
         dev_switch.set_active(snapshot.enable_developer_extras);
         dev_switch.set_halign(Align::End);
 
+        let suggestions_label = Label::new(Some("Search Suggestions"));
+        suggestions_label.set_halign(Align::Start);
+        suggestions_label.set_hexpand(true);
+        let suggestions_switch = Switch::new();
+        suggestions_switch.set_active(snapshot.enable_search_suggestions);
+        suggestions_switch.set_halign(Align::End);
+
         grid.attach(&js_label, 0, 0, 1, 1);
         grid.attach(&js_switch, 1, 0, 1, 1);
         grid.attach(&dev_label, 0, 1, 1, 1);
         grid.attach(&dev_switch, 1, 1, 1, 1);
+        grid.attach(&suggestions_label, 0, 2, 1, 1);
+        grid.attach(&suggestions_switch, 1, 2, 1, 1);
 
         root.append(&home_label);
         root.append(&home_dropdown);
@@ -428,6 +538,7 @@ impl SidePanel {
             let layout_dropdown = layout_dropdown.clone();
             let js_switch = js_switch.clone();
             let dev_switch = dev_switch.clone();
+            let suggestions_switch = suggestions_switch.clone();
             Rc::new(move || {
                 let h_idx = home_dropdown.selected() as usize;
                 let s_idx = search_dropdown.selected() as usize;
@@ -457,6 +568,7 @@ impl SidePanel {
                     tab_layout,
                     enable_javascript: js_switch.is_active(),
                     enable_developer_extras: dev_switch.is_active(),
+                    enable_search_suggestions: suggestions_switch.is_active(),
                 };
 
                 if let Err(err) = db.save_settings(&updated) {
@@ -495,10 +607,124 @@ impl SidePanel {
             js_switch.connect_active_notify(move |_| apply());
         }
         {
-            let apply = apply_and_save;
+            let apply = apply_and_save.clone();
             dev_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            suggestions_switch.connect_active_notify(move |_| apply());
         }
 
         root
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HistoryTimelineItem {
+    DateHeader(String),
+    TimeGap,
+    Entry(HistoryEntry),
+    Empty,
+}
+
+fn format_history_date(unix_secs: i64) -> (String, String) {
+    let Some(dt) = glib::DateTime::from_unix_local(unix_secs).ok() else {
+        return (String::new(), "Unknown Date".to_string());
+    };
+    let key = dt
+        .format("%Y-%m-%d")
+        .map(|s| s.to_string())
+        .unwrap_or_default();
+
+    if let Ok(now) = glib::DateTime::now_local() {
+        let today_key = now
+            .format("%Y-%m-%d")
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if key == today_key {
+            return (key, "Today".to_string());
+        }
+        if let Ok(yesterday) = now.add_days(-1) {
+            let yest_key = yesterday
+                .format("%Y-%m-%d")
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if key == yest_key {
+                return (key, "Yesterday".to_string());
+            }
+        }
+    }
+
+    let label = dt
+        .format("%b %d, %Y")
+        .map(|s| s.to_string())
+        .unwrap_or_else(|_| key.clone());
+    (key, label)
+}
+
+fn build_history_timeline_items(entries: Vec<HistoryEntry>) -> Vec<HistoryTimelineItem> {
+    if entries.is_empty() {
+        return vec![HistoryTimelineItem::Empty];
+    }
+
+    let mut items = Vec::with_capacity(entries.len() + 8);
+    let mut prev_date_key: Option<String> = None;
+    let mut prev_visited_at: Option<i64> = None;
+
+    for entry in entries {
+        let (date_key, date_label) = format_history_date(entry.visited_at);
+        let date_changed = prev_date_key.as_deref() != Some(date_key.as_str());
+
+        if date_changed {
+            items.push(HistoryTimelineItem::DateHeader(date_label));
+            prev_date_key = Some(date_key);
+        } else if let Some(prev_ts) = prev_visited_at
+            && (prev_ts - entry.visited_at).abs() > 3600
+        {
+            items.push(HistoryTimelineItem::TimeGap);
+        }
+
+        prev_visited_at = Some(entry.visited_at);
+        items.push(HistoryTimelineItem::Entry(entry));
+    }
+
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_inserts_date_headers_and_hour_gaps() {
+        let base = 1_766_050_000;
+        let entries = vec![
+            HistoryEntry {
+                id: 3,
+                url: "https://a.com".to_string(),
+                title: "A".to_string(),
+                visited_at: base,
+            },
+            HistoryEntry {
+                id: 2,
+                url: "https://b.com".to_string(),
+                title: "B".to_string(),
+                visited_at: base - 1800, // 30m apart: no gap
+            },
+            HistoryEntry {
+                id: 1,
+                url: "https://c.com".to_string(),
+                title: "C".to_string(),
+                visited_at: base - 5500, // >1h apart from B: gap
+            },
+        ];
+
+        let items = build_history_timeline_items(entries);
+        assert!(matches!(items[0], HistoryTimelineItem::DateHeader(_)));
+        assert!(matches!(items[1], HistoryTimelineItem::Entry(_)));
+        assert!(matches!(items[2], HistoryTimelineItem::Entry(_)));
+        assert!(matches!(items[3], HistoryTimelineItem::TimeGap));
+        assert!(matches!(items[4], HistoryTimelineItem::Entry(_)));
+        assert_eq!(items.len(), 5);
     }
 }

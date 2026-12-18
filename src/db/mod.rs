@@ -139,6 +139,58 @@ impl Database {
         rows.collect()
     }
 
+    /// Returns distinct-URL history entries matching `query`, ordered by most recent visit.
+    pub fn search_history_distinct(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<HistoryEntry>> {
+        let conn = self.conn.borrow();
+        let trimmed = query.trim();
+        let limit_i64 = limit as i64;
+
+        let map_row = |row: &rusqlite::Row<'_>| {
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                visited_at: row.get(3)?,
+            })
+        };
+
+        if trimmed.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT MAX(id) AS max_id, url,
+                        COALESCE(NULLIF((SELECT h2.title FROM history h2
+                                         WHERE h2.url = history.url AND h2.title != ''
+                                         ORDER BY h2.visited_at DESC, h2.id DESC LIMIT 1), ''), '') AS title,
+                        MAX(visited_at) AS max_visited
+                 FROM history
+                 GROUP BY url
+                 ORDER BY max_visited DESC, max_id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit_i64], map_row)?;
+            rows.collect()
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT MAX(id) AS max_id, url,
+                        COALESCE(NULLIF((SELECT h2.title FROM history h2
+                                         WHERE h2.url = history.url AND h2.title != ''
+                                         ORDER BY h2.visited_at DESC, h2.id DESC LIMIT 1), ''), '') AS title,
+                        MAX(visited_at) AS max_visited
+                 FROM history
+                 WHERE url LIKE ?1 OR title LIKE ?1
+                 GROUP BY url
+                 ORDER BY max_visited DESC, max_id DESC
+                 LIMIT ?2",
+            )?;
+            let pattern = format!("%{trimmed}%");
+            let rows = stmt.query_map(params![pattern, limit_i64], map_row)?;
+            rows.collect()
+        }
+    }
+
     pub fn clear_history(&self) -> rusqlite::Result<()> {
         let conn = self.conn.borrow();
         conn.execute("DELETE FROM history", [])?;
@@ -164,6 +216,9 @@ impl Database {
                 "tab_layout" => settings.tab_layout = TabLayoutMode::from_str_lossy(&value),
                 "enable_javascript" => settings.enable_javascript = value == "true",
                 "enable_developer_extras" => settings.enable_developer_extras = value == "true",
+                "enable_search_suggestions" => {
+                    settings.enable_search_suggestions = value == "true"
+                }
                 _ => {}
             }
         }
@@ -189,6 +244,14 @@ impl Database {
             (
                 "enable_developer_extras",
                 if settings.enable_developer_extras {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            (
+                "enable_search_suggestions",
+                if settings.enable_search_suggestions {
                     "true"
                 } else {
                     "false"
@@ -251,9 +314,30 @@ mod tests {
             tab_layout: TabLayoutMode::Horizontal,
             enable_javascript: false,
             enable_developer_extras: true,
+            enable_search_suggestions: false,
         };
         db.save_settings(&custom).unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded, custom);
+    }
+
+    #[test]
+    fn distinct_history_search() {
+        let db = Database::open_in_memory().unwrap();
+        db.record_visit("https://example.com", "Example Old")
+            .unwrap();
+        db.record_visit("https://rust-lang.org", "Rust").unwrap();
+        db.record_visit("https://example.com", "Example New")
+            .unwrap();
+
+        let results = db.search_history_distinct("example", 10).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].url, "https://example.com");
+        assert_eq!(results[0].title, "Example New");
+
+        let all = db.search_history_distinct("", 10).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].url, "https://example.com");
+        assert_eq!(all[1].url, "https://rust-lang.org");
     }
 }

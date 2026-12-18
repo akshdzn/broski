@@ -3,18 +3,23 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
-    EventControllerMotion, HeaderBar, Orientation, Overflow, Overlay, PackType, ProgressBar,
-    PropagationPhase, Revealer, RevealerTransitionType, Stack, WindowControls, WindowHandle,
-    gdk, gio,
+    Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, EventControllerFocus,
+    EventControllerKey, EventControllerMotion, HeaderBar, Orientation, Overflow, Overlay, PackType,
+    ProgressBar, PropagationPhase, Revealer, RevealerTransitionType, Stack, WindowControls,
+    WindowHandle, Align, gdk, gio, glib,
 };
 use webkit6::Settings as WebKitSettings;
 use webkit6::prelude::*;
 
+use crate::browser::autocomplete::{
+    MAX_SEARCH_SUGGESTIONS, Suggestion, SuggestionKind, collect_local_suggestions,
+    fetch_search_suggestions_sync, should_fetch_remote_suggestions,
+};
 use crate::browser::tab::{BrowserTab, TabCallbacks};
 use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, TabLayoutMode};
+use crate::ui::autocomplete::AutocompletePopup;
 use crate::ui::side_panel::{SidePanel, apply_theme};
 use crate::ui::tab_sidebar::TabSidebar;
 
@@ -54,7 +59,11 @@ headerbar {
 .tab-title-btn,
 .tab-title-btn:hover,
 .tab-title-btn:active,
-.tab-title-btn:focus {
+.tab-title-btn:focus,
+.tab-sidebar button.tab-title-btn,
+.tab-sidebar button.tab-title-btn:hover,
+.tab-sidebar button.tab-title-btn:active,
+.tab-sidebar button.tab-title-btn:focus {
     background: none;
     background-color: transparent;
     box-shadow: none;
@@ -142,16 +151,12 @@ headerbar {
     margin-right: 0;
     box-shadow: none;
 }
-.floating-window-controls windowcontrols button {
+.floating-window-controls windowcontrols button,
+.floating-window-controls windowcontrols button:hover,
+.floating-window-controls windowcontrols button:active {
     background: none;
     background-color: transparent;
     box-shadow: none;
-}
-.floating-window-controls windowcontrols button:hover {
-    background-color: alpha(@window_fg_color, 0.12);
-}
-.floating-window-controls windowcontrols button:active {
-    background-color: alpha(@window_fg_color, 0.18);
 }
 .url-overlay {
     border-radius: 6px;
@@ -169,12 +174,90 @@ headerbar {
     min-height: 2px;
     border-radius: 0;
 }
+.autocomplete-popover contents {
+    padding: 4px;
+    border-radius: 10px;
+}
+.autocomplete-list {
+    background-color: transparent;
+}
+.autocomplete-row {
+    border-radius: 6px;
+    padding: 2px 4px;
+}
+.autocomplete-row:selected {
+    background-color: alpha(@accent_bg_color, 0.22);
+}
+.autocomplete-title {
+    font-weight: 500;
+}
+.autocomplete-subtitle {
+    font-size: 0.85em;
+    opacity: 0.65;
+}
+.autocomplete-badge {
+    font-size: 0.75em;
+    opacity: 0.6;
+    padding: 2px 6px;
+    border-radius: 4px;
+    background-color: alpha(@window_fg_color, 0.08);
+}
+.history-list {
+    background-color: transparent;
+}
+.history-list > row {
+    padding: 0;
+    background: none;
+    background-color: transparent;
+}
+.history-list > row:hover,
+.history-list > row:active,
+.history-list > row:selected {
+    background: none;
+    background-color: transparent;
+}
+.history-date-header {
+    padding: 8px 0;
+    font-size: 0.85em;
+    font-weight: 600;
+    opacity: 0.65;
+}
+.history-time-gap {
+    padding: 2px 0;
+}
+.history-time-gap-line {
+    background-color: alpha(@window_fg_color, 0.2);
+    border-radius: 1px;
+}
+.history-card {
+    background-color: alpha(@window_fg_color, 0.05);
+    border: none;
+    border-radius: 10px;
+    padding: 8px 10px;
+    margin: 3px 2px;
+}
+.history-card:hover {
+    background-color: alpha(@window_fg_color, 0.09);
+}
+.history-card:active {
+    background-color: alpha(@window_fg_color, 0.13);
+}
+.history-card-title {
+    font-weight: 600;
+}
+.history-card-url {
+    font-size: 0.85em;
+}
+.history-card-time {
+    font-size: 0.82em;
+}
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 type LayoutChangedCallback = Rc<RefCell<Option<Rc<dyn Fn(TabLayoutMode)>>>>;
 type ToggleCompactCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
 
 #[derive(Clone)]
 pub struct BrowserWindow {
@@ -197,6 +280,10 @@ pub struct BrowserWindow {
     sidebar_btn: Button,
     url_entry: Entry,
     url_overlay: Overlay,
+    url_box: GtkBox,
+    autocomplete: AutocompletePopup,
+    suppress_autocomplete: Rc<Cell<bool>>,
+    autocomplete_req_id: Rc<Cell<u64>>,
     progress_bar: ProgressBar,
     tabs: Rc<RefCell<Vec<BrowserTab>>>,
     active_tab_id: Rc<Cell<Option<u64>>>,
@@ -272,6 +359,19 @@ impl BrowserWindow {
         url_overlay.add_css_class("url-overlay");
         url_overlay.set_child(Some(&url_entry));
         url_overlay.add_overlay(&progress_bar);
+
+        let url_box = GtkBox::new(Orientation::Horizontal, 0);
+        url_box.append(&url_overlay);
+
+        let suggestion_cb: SuggestionActivateCallback = Rc::new(RefCell::new(None));
+        let autocomplete = AutocompletePopup::new(&url_box, &url_entry, {
+            let suggestion_cb = suggestion_cb.clone();
+            Rc::new(move |suggestion| {
+                if let Some(cb) = suggestion_cb.borrow().as_ref() {
+                    cb(suggestion);
+                }
+            })
+        });
 
         // 4. Main content area: [ TabSidebar | (ProgressBar + WebView Stack) | SidePanel ]
         let stack = Stack::new();
@@ -450,6 +550,10 @@ impl BrowserWindow {
             sidebar_btn,
             url_entry,
             url_overlay,
+            url_box,
+            autocomplete,
+            suppress_autocomplete: Rc::new(Cell::new(false)),
+            autocomplete_req_id: Rc::new(Cell::new(0)),
             progress_bar,
             tabs: Rc::new(RefCell::new(Vec::new())),
             active_tab_id: Rc::new(Cell::new(None)),
@@ -473,6 +577,12 @@ impl BrowserWindow {
             *new_tab_cb.borrow_mut() = Some(Rc::new(move || {
                 let home = b.app_settings.borrow().homepage.clone();
                 b.open_tab(&home);
+            }));
+        }
+        {
+            let b = browser.clone();
+            *suggestion_cb.borrow_mut() = Some(Rc::new(move |suggestion| {
+                b.activate_suggestion(suggestion);
             }));
         }
 
@@ -516,6 +626,7 @@ impl BrowserWindow {
     }
 
     pub fn apply_tab_layout(&self, mode: TabLayoutMode) {
+        self.autocomplete.hide();
         let is_vertical = mode == TabLayoutMode::Vertical;
         if is_vertical {
             self.tab_bar_row.set_visible(false);
@@ -525,11 +636,12 @@ impl BrowserWindow {
             self.url_entry.set_max_width_chars(0);
             self.url_entry.set_hexpand(true);
             self.url_overlay.set_hexpand(true);
+            self.url_box.set_hexpand(true);
             self.tab_sidebar.attach_controls(
                 &self.back_btn,
                 &self.forward_btn,
                 &self.reload_btn,
-                &self.url_overlay,
+                &self.url_box,
                 &self.tab_strip,
                 &self.sidebar_btn,
             );
@@ -555,7 +667,7 @@ impl BrowserWindow {
             Self::detach_from_parent(&self.forward_btn);
             Self::detach_from_parent(&self.reload_btn);
             Self::detach_from_parent(&self.new_tab_btn);
-            Self::detach_from_parent(&self.url_overlay);
+            Self::detach_from_parent(&self.url_box);
             Self::detach_from_parent(&self.sidebar_btn);
             Self::detach_from_parent(&self.tab_strip);
 
@@ -568,7 +680,8 @@ impl BrowserWindow {
             self.url_entry.set_max_width_chars(56);
             self.url_entry.set_hexpand(false);
             self.url_overlay.set_hexpand(false);
-            self.header_bar.set_title_widget(Some(&self.url_overlay));
+            self.url_box.set_hexpand(false);
+            self.header_bar.set_title_widget(Some(&self.url_box));
 
             self.header_bar.pack_end(&self.sidebar_btn);
 
@@ -590,6 +703,7 @@ impl BrowserWindow {
         if self.app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
             return;
         }
+        self.autocomplete.hide();
         let next_compact = !self.tab_sidebar.is_compact();
         self.tab_sidebar.set_compact(next_compact);
         self.stack.set_margin_start(if next_compact { 0 } else { 3 });
@@ -640,7 +754,69 @@ impl BrowserWindow {
 
         {
             let b = self.clone();
+            self.url_entry.connect_changed(move |entry| {
+                if b.suppress_autocomplete.get() || !b.url_entry_is_focused() {
+                    return;
+                }
+                b.update_autocomplete(entry.text().as_str());
+            });
+        }
+
+        {
+            let b = self.clone();
+            let key_ctrl = EventControllerKey::new();
+            key_ctrl.set_propagation_phase(PropagationPhase::Capture);
+            key_ctrl.connect_key_pressed(move |_, key, _, _| match key {
+                gdk::Key::Down => {
+                    if b.autocomplete.move_selection(1) {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::Key::Up => {
+                    if b.autocomplete.move_selection(-1) {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::Key::Escape => {
+                    if b.autocomplete.is_visible() {
+                        b.autocomplete.hide();
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                _ => glib::Propagation::Proceed,
+            });
+            self.url_entry.add_controller(key_ctrl);
+        }
+
+        {
+            let b = self.clone();
+            let focus_ctrl = EventControllerFocus::new();
+            focus_ctrl.connect_leave(move |_| {
+                let b = b.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(120), move || {
+                    if !b.url_entry_is_focused() {
+                        b.autocomplete.hide();
+                    }
+                });
+            });
+            self.url_entry.add_controller(focus_ctrl);
+        }
+
+        {
+            let b = self.clone();
             self.url_entry.connect_activate(move |entry| {
+                if let Some(selected) = b.autocomplete.selected_suggestion() {
+                    b.autocomplete.hide();
+                    b.activate_suggestion(&selected);
+                    return;
+                }
+                b.autocomplete.hide();
                 let settings = b.app_settings.borrow().clone();
                 let target = normalize_input(
                     entry.text().as_str(),
@@ -808,6 +984,7 @@ impl BrowserWindow {
     }
 
     fn activate_tab(&self, id: u64) {
+        self.autocomplete.hide();
         self.active_tab_id.set(Some(id));
         let tabs = self.tabs.borrow();
         for tab in tabs.iter() {
@@ -888,13 +1065,112 @@ impl BrowserWindow {
             self.progress_bar.set_visible(false);
         }
 
-        if !self.url_entry.has_focus()
+        if !self.url_entry_is_focused()
             && let Some(uri) = wv.uri()
         {
-            self.url_entry.set_text(uri.as_str());
+            self.set_url_text_silently(uri.as_str());
         }
 
         let title = tab.display_title();
         self.window.set_title(Some(&format!("{title} — Broski")));
+    }
+
+    fn url_entry_is_focused(&self) -> bool {
+        self.url_entry.has_focus() || self.url_entry.focus_child().is_some()
+    }
+
+    fn set_url_text_silently(&self, text: &str) {
+        self.suppress_autocomplete.set(true);
+        self.url_entry.set_text(text);
+        self.suppress_autocomplete.set(false);
+    }
+
+    fn activate_suggestion(&self, suggestion: &Suggestion) {
+        match suggestion.kind {
+            SuggestionKind::OpenTab { tab_id } => {
+                self.activate_tab(tab_id);
+                if let Some(wv) = self.active_web_view() {
+                    wv.grab_focus();
+                }
+            }
+            SuggestionKind::History | SuggestionKind::SearchQuery => {
+                self.set_url_text_silently(&suggestion.url);
+                if let Some(wv) = self.active_web_view() {
+                    wv.load_uri(&suggestion.url);
+                    wv.grab_focus();
+                }
+            }
+        }
+    }
+
+    fn open_tab_candidates(&self) -> Vec<crate::browser::autocomplete::OpenTabCandidate> {
+        self.tabs
+            .borrow()
+            .iter()
+            .map(|t| crate::browser::autocomplete::OpenTabCandidate {
+                id: t.id,
+                title: t.display_title(),
+                url: t.web_view.uri().map(|u| u.to_string()).unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn update_autocomplete(&self, query: &str) {
+        let local = collect_local_suggestions(
+            query,
+            &self.open_tab_candidates(),
+            self.active_tab_id.get(),
+            &self.db,
+        );
+        let settings = self.app_settings.borrow().clone();
+        self.autocomplete
+            .set_suggestions(local.clone(), settings.tab_layout);
+
+        let req_id = self.autocomplete_req_id.get().wrapping_add(1);
+        self.autocomplete_req_id.set(req_id);
+
+        if !settings.enable_search_suggestions || !should_fetch_remote_suggestions(query) {
+            return;
+        }
+
+        let query_owned = query.to_string();
+        let b = self.clone();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(150), move || {
+            if b.autocomplete_req_id.get() != req_id || !b.url_entry_is_focused() {
+                return;
+            }
+            let search_engine = settings.search_engine.clone();
+            let layout = settings.tab_layout;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let remote = fetch_search_suggestions_sync(
+                    &query_owned,
+                    &search_engine,
+                    MAX_SEARCH_SUGGESTIONS,
+                );
+                let _ = tx.send(remote);
+            });
+
+            let b_poll = b.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(20), move || {
+                if b_poll.autocomplete_req_id.get() != req_id || !b_poll.url_entry_is_focused() {
+                    return glib::ControlFlow::Break;
+                }
+                match rx.try_recv() {
+                    Ok(remote) => {
+                        let mut combined = local.clone();
+                        for item in remote {
+                            if !combined.iter().any(|existing| existing.url == item.url) {
+                                combined.push(item);
+                            }
+                        }
+                        b_poll.autocomplete.set_suggestions(combined, layout);
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => glib::ControlFlow::Break,
+                }
+            });
+        });
     }
 }

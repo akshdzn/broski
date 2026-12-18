@@ -63,6 +63,7 @@ pub struct AppSettings {
     pub tab_layout: TabLayoutMode,
     pub enable_javascript: bool,
     pub enable_developer_extras: bool,
+    pub enable_search_suggestions: bool,
 }
 
 impl Default for AppSettings {
@@ -74,6 +75,7 @@ impl Default for AppSettings {
             tab_layout: TabLayoutMode::Vertical,
             enable_javascript: true,
             enable_developer_extras: false,
+            enable_search_suggestions: true,
         }
     }
 }
