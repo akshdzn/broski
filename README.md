@@ -3,7 +3,7 @@ lightweight linux browser. WIP
 
 ## Todo
 
-- [ ] resolve logins (popups resolved)
+- [ ] resolve logins (fix popups)
 
 ### Basic Browser Functionality
 
