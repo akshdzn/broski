@@ -3,7 +3,8 @@ lightweight linux browser. WIP
 
 ## Todo
 
-- [ ] resolve logins (fix popups)
+- [x] resolve logins (fix popups)
+- [ ] profiles
 
 ### Basic Browser Functionality
 
@@ -15,8 +16,8 @@ lightweight linux browser. WIP
 - [x] Browsing history timeline, search, and clear history
 - [x] Developer tools / inspector toggle
 - [x] Core keyboard shortcuts (`Ctrl+T`, `Ctrl+R`, `Ctrl+B`, `Alt+Left/Right`, `Escape`)
+- [x] File downloads manager (progress, open downloaded folder) (Barebones)
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
-- [ ] File downloads manager (progress, pause/cancel, open downloaded file/folder)
 - [ ] Find in page (`Ctrl+F` with match count and next/previous navigation)
 - [ ] Page zoom controls (`Ctrl++`, `Ctrl+-`, `Ctrl+0`)
 - [ ] Private / incognito browsing mode (ephemeral session, no history recording)

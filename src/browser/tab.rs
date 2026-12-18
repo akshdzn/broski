@@ -3,35 +3,81 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, EventControllerMotion, Image, Label, Orientation, pango,
+    Align, Box as GtkBox, Button, EventControllerMotion, Image, Label, Orientation, Stack, gdk,
+    pango,
 };
 use webkit6::prelude::*;
-use webkit6::{LoadEvent, NavigationAction, Settings as WebKitSettings, WebView};
+use webkit6::{
+    LoadEvent, NavigationAction, NavigationPolicyDecision, NavigationType, PolicyDecisionType,
+    Settings as WebKitSettings, WebView,
+};
 
+use crate::browser::downloads::DownloadManager;
 use crate::browser::favicon;
 use crate::db::Database;
+use crate::ui::downloads_page::{DOWNLOADS_PAGE_URL, DownloadsPage};
 
 pub type CreateWebViewCallback =
     Rc<dyn Fn(&WebView, &NavigationAction) -> Option<gtk4::Widget>>;
+
+/// Returns `true` when a navigation action is a middle-click on a link.
+pub fn is_middle_click_link(nav_type: NavigationType, mouse_button: u32) -> bool {
+    nav_type == NavigationType::LinkClicked && mouse_button == gdk::BUTTON_MIDDLE
+}
+
+/// Opens middle-clicked links in a new tab instead of navigating the current `WebView`.
+pub fn connect_middle_click_new_tab(web_view: &WebView, on_open_new_tab: Rc<dyn Fn(&str)>) {
+    web_view.connect_decide_policy(move |_, decision, decision_type| {
+        if !matches!(
+            decision_type,
+            PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction
+        ) {
+            return false;
+        }
+        let Some(nav_decision) = decision.downcast_ref::<NavigationPolicyDecision>() else {
+            return false;
+        };
+        let Some(nav_action) = nav_decision.navigation_action() else {
+            return false;
+        };
+        if is_middle_click_link(nav_action.navigation_type(), nav_action.mouse_button())
+            && let Some(req) = nav_action.request()
+            && let Some(uri) = req.uri()
+            && !uri.is_empty()
+        {
+            decision.ignore();
+            on_open_new_tab(uri.as_str());
+            return true;
+        }
+        false
+    });
+}
 
 /// Callbacks from a `BrowserTab` to the owning `BrowserWindow`.
 pub struct TabCallbacks {
     pub on_activate: Rc<dyn Fn(u64)>,
     pub on_close: Rc<dyn Fn(u64)>,
     pub on_state_changed: Rc<dyn Fn(u64)>,
+    pub on_open_new_tab: Rc<dyn Fn(&str)>,
     pub on_create_web_view: CreateWebViewCallback,
 }
 
-/// Represents one browser tab: its `WebView`, tab-strip widget, and visit tracking.
+/// Represents one browser tab: its `content_stack` (`WebView` + native `broski://` pages),
+/// tab-strip widget, and visit tracking.
 pub struct BrowserTab {
     pub id: u64,
     pub stack_name: String,
+    pub content_stack: Stack,
     pub web_view: WebView,
     pub tab_widget: GtkBox,
     select_content: GtkBox,
     icon_image: Image,
     title_label: Label,
     close_btn: Button,
+    download_manager: DownloadManager,
+    internal_url: Rc<RefCell<Option<String>>>,
+    downloads_page: Rc<RefCell<Option<DownloadsPage>>>,
+    on_state_changed: Rc<dyn Fn(u64)>,
 }
 
 impl BrowserTab {
@@ -39,6 +85,7 @@ impl BrowserTab {
         id: u64,
         webkit_settings: &WebKitSettings,
         db: Database,
+        download_manager: &DownloadManager,
         initial_uri: &str,
         callbacks: TabCallbacks,
     ) -> Self {
@@ -47,28 +94,39 @@ impl BrowserTab {
             .hexpand(true)
             .vexpand(true)
             .build();
-        web_view.load_uri(initial_uri);
-        Self::with_web_view(id, web_view, db, callbacks)
+        let tab = Self::with_web_view(id, web_view, db, download_manager, callbacks);
+        tab.load_uri(initial_uri);
+        tab
     }
 
     pub fn from_web_view(
         id: u64,
         web_view: WebView,
         db: Database,
+        download_manager: &DownloadManager,
         callbacks: TabCallbacks,
     ) -> Self {
         web_view.set_hexpand(true);
         web_view.set_vexpand(true);
-        Self::with_web_view(id, web_view, db, callbacks)
+        Self::with_web_view(id, web_view, db, download_manager, callbacks)
     }
 
     fn with_web_view(
         id: u64,
         web_view: WebView,
         db: Database,
+        download_manager: &DownloadManager,
         callbacks: TabCallbacks,
     ) -> Self {
         let stack_name = format!("tab-{id}");
+        let content_stack = Stack::new();
+        content_stack.set_hexpand(true);
+        content_stack.set_vexpand(true);
+        content_stack.add_named(&web_view, Some("web"));
+        content_stack.set_visible_child_name("web");
+
+        let internal_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let downloads_page: Rc<RefCell<Option<DownloadsPage>>> = Rc::new(RefCell::new(None));
 
         // Tab header widget: [ Select Button (Icon + Label) | Close Button | Separator ]
         let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
@@ -145,7 +203,11 @@ impl BrowserTab {
             let db = db.clone();
             let last_visit_id = last_visit_id.clone();
             let on_state_changed = callbacks.on_state_changed.clone();
+            let internal_url = internal_url.clone();
             web_view.connect_title_notify(move |wv| {
+                if internal_url.borrow().is_some() {
+                    return;
+                }
                 let real_title = wv
                     .title()
                     .map(|s| s.to_string())
@@ -171,7 +233,11 @@ impl BrowserTab {
         {
             let icon_image = icon_image.clone();
             let last_favicon_origin = last_favicon_origin.clone();
+            let internal_url = internal_url.clone();
             web_view.connect_favicon_notify(move |wv| {
+                if internal_url.borrow().is_some() {
+                    return;
+                }
                 let current_uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
                 let current_origin = favicon::origin_of(&current_uri).unwrap_or_default();
 
@@ -220,7 +286,10 @@ impl BrowserTab {
                     && let Some(uri) = wv.uri()
                 {
                     let uri_str = uri.as_str();
-                    if !uri_str.is_empty() && uri_str != "about:blank" {
+                    if !uri_str.is_empty()
+                        && uri_str != "about:blank"
+                        && !uri_str.starts_with("broski://")
+                    {
                         let mut prev = last_recorded_uri.borrow_mut();
                         if *prev != uri_str {
                             *prev = uri_str.to_string();
@@ -248,6 +317,9 @@ impl BrowserTab {
             let on_create_web_view = callbacks.on_create_web_view.clone();
             web_view.connect_create(move |wv, nav_action| on_create_web_view(wv, nav_action));
         }
+
+        // Handle middle-clicking links by opening them in a new tab.
+        connect_middle_click_new_tab(&web_view, callbacks.on_open_new_tab.clone());
 
         // Close the tab if the page requests window.close().
         {
@@ -280,12 +352,134 @@ impl BrowserTab {
         Self {
             id,
             stack_name,
+            content_stack,
             web_view,
             tab_widget,
             select_content,
             icon_image,
             title_label,
             close_btn,
+            download_manager: download_manager.clone(),
+            internal_url,
+            downloads_page,
+            on_state_changed: callbacks.on_state_changed,
+        }
+    }
+
+    pub fn load_uri(&self, uri: &str) {
+        if uri.starts_with(DOWNLOADS_PAGE_URL) {
+            let mut dp_opt = self.downloads_page.borrow_mut();
+            let page = dp_opt.get_or_insert_with(|| {
+                let p = DownloadsPage::new(self.download_manager.clone());
+                self.content_stack.add_named(&p.root, Some("downloads"));
+                p
+            });
+            page.refresh();
+            *self.internal_url.borrow_mut() = Some(DOWNLOADS_PAGE_URL.to_string());
+            self.content_stack.set_visible_child_name("downloads");
+            self.title_label.set_text("Downloads");
+            self.tab_widget.set_tooltip_text(Some("Downloads"));
+            self.icon_image.set_icon_name(Some("folder-download-symbolic"));
+            (self.on_state_changed)(self.id);
+        } else {
+            *self.internal_url.borrow_mut() = None;
+            self.content_stack.set_visible_child_name("web");
+            self.sync_web_header();
+            self.web_view.load_uri(uri);
+            (self.on_state_changed)(self.id);
+        }
+    }
+
+    fn sync_web_header(&self) {
+        let title = self
+            .web_view
+            .title()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.web_view.uri().map(|u| u.to_string()))
+            .unwrap_or_else(|| "New Tab".to_string());
+        self.title_label.set_text(&title);
+        self.tab_widget.set_tooltip_text(Some(&title));
+        if let Some(texture) = self.web_view.favicon() {
+            self.icon_image.set_paintable(Some(&texture));
+        } else if let Some(uri) = self.web_view.uri()
+            && let Some(cached) = favicon::cached_favicon(uri.as_str())
+        {
+            self.icon_image.set_paintable(Some(&cached));
+        } else {
+            self.icon_image.set_icon_name(Some("web-browser-symbolic"));
+        }
+    }
+
+    pub fn is_internal_page(&self) -> bool {
+        self.internal_url.borrow().is_some()
+    }
+
+    pub fn current_uri(&self) -> Option<String> {
+        if let Some(internal) = self.internal_url.borrow().clone() {
+            return Some(internal);
+        }
+        self.web_view.uri().map(|u| u.to_string())
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        if self.is_internal_page() {
+            self.web_view
+                .uri()
+                .is_some_and(|u| !u.is_empty())
+        } else {
+            self.web_view.can_go_back()
+        }
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.is_internal_page() && self.web_view.can_go_forward()
+    }
+
+    pub fn go_back(&self) {
+        if self.is_internal_page() {
+            if self.web_view.uri().is_some_and(|u| !u.is_empty()) {
+                *self.internal_url.borrow_mut() = None;
+                self.content_stack.set_visible_child_name("web");
+                self.sync_web_header();
+                (self.on_state_changed)(self.id);
+            }
+        } else {
+            self.web_view.go_back();
+        }
+    }
+
+    pub fn go_forward(&self) {
+        if !self.is_internal_page() {
+            self.web_view.go_forward();
+        }
+    }
+
+    pub fn reload(&self) {
+        if self.is_internal_page() {
+            if let Some(page) = self.downloads_page.borrow().as_ref() {
+                page.refresh();
+            }
+        } else {
+            self.web_view.reload();
+        }
+    }
+
+    pub fn stop_loading(&self) {
+        if !self.is_internal_page() {
+            self.web_view.stop_loading();
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        !self.is_internal_page() && self.web_view.is_loading()
+    }
+
+    pub fn estimated_load_progress(&self) -> f64 {
+        if self.is_internal_page() {
+            1.0
+        } else {
+            self.web_view.estimated_load_progress()
         }
     }
 
@@ -335,5 +529,36 @@ impl BrowserTab {
 
     pub fn display_title(&self) -> String {
         self.title_label.text().to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_middle_click_link;
+    use gtk4::gdk;
+    use webkit6::NavigationType;
+
+    #[test]
+    fn detects_middle_click_on_links_only() {
+        assert!(is_middle_click_link(
+            NavigationType::LinkClicked,
+            gdk::BUTTON_MIDDLE
+        ));
+        assert!(!is_middle_click_link(
+            NavigationType::LinkClicked,
+            gdk::BUTTON_PRIMARY
+        ));
+        assert!(!is_middle_click_link(
+            NavigationType::LinkClicked,
+            gdk::BUTTON_SECONDARY
+        ));
+        assert!(!is_middle_click_link(
+            NavigationType::Other,
+            gdk::BUTTON_MIDDLE
+        ));
+        assert!(!is_middle_click_link(
+            NavigationType::FormSubmitted,
+            gdk::BUTTON_MIDDLE
+        ));
     }
 }

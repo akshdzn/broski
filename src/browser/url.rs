@@ -32,6 +32,7 @@ pub fn has_scheme(s: &str) -> bool {
         || lower.starts_with("https://")
         || lower.starts_with("file://")
         || lower.starts_with("about:")
+        || lower.starts_with("broski://")
         || lower.starts_with("data:")
 }
 
@@ -64,6 +65,10 @@ mod tests {
         assert_eq!(normalize_input("", SEARCH, HOME), HOME);
         assert_eq!(normalize_input("https://rust-lang.org", SEARCH, HOME), "https://rust-lang.org");
         assert_eq!(normalize_input("about:blank", SEARCH, HOME), "about:blank");
+        assert_eq!(
+            normalize_input("broski://downloads", SEARCH, HOME),
+            "broski://downloads"
+        );
         assert_eq!(normalize_input("example.com", SEARCH, HOME), "https://example.com");
         assert_eq!(normalize_input("localhost:8080/test", SEARCH, HOME), "http://localhost:8080/test");
         assert_eq!(

@@ -25,7 +25,10 @@ pub struct TabSidebar {
     spacer: GtkBox,
     url_slot: GtkBox,
     tab_strip_slot: GtkBox,
+    bottom_bar: GtkBox,
     sidebar_slot: GtkBox,
+    bottom_spacer: GtkBox,
+    downloads_slot: GtkBox,
     collapse_btn: Button,
     new_tab_inner: GtkBox,
     new_tab_label: Label,
@@ -110,11 +113,18 @@ impl TabSidebar {
             .build();
         container.append(&scrolled);
 
-        // Bottom utility bar (History & Settings SidePanel toggle)
+        // Bottom utility bar (History & Settings SidePanel toggle on left, Downloads on right)
         let bottom_bar = GtkBox::new(Orientation::Horizontal, 4);
 
         let sidebar_slot = GtkBox::new(Orientation::Horizontal, 0);
+        let bottom_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        bottom_spacer.set_hexpand(true);
+        let downloads_slot = GtkBox::new(Orientation::Horizontal, 0);
+        downloads_slot.set_halign(Align::End);
+
         bottom_bar.append(&sidebar_slot);
+        bottom_bar.append(&bottom_spacer);
+        bottom_bar.append(&downloads_slot);
         container.append(&bottom_bar);
 
         // Right-edge resize handle
@@ -157,7 +167,10 @@ impl TabSidebar {
             spacer,
             url_slot,
             tab_strip_slot,
+            bottom_bar,
             sidebar_slot,
+            bottom_spacer,
+            downloads_slot,
             collapse_btn,
             new_tab_inner,
             new_tab_label,
@@ -221,11 +234,19 @@ impl TabSidebar {
             self.resize_handle.set_visible(false);
             self.collapse_btn.set_hexpand(true);
             self.collapse_btn.set_halign(Align::Fill);
+            self.bottom_bar.set_orientation(Orientation::Vertical);
+            self.bottom_spacer.set_visible(false);
             self.sidebar_slot.set_hexpand(true);
             self.sidebar_slot.set_halign(Align::Fill);
             if let Some(sb) = self.sidebar_slot.first_child() {
                 sb.set_hexpand(true);
                 sb.set_halign(Align::Fill);
+            }
+            self.downloads_slot.set_hexpand(true);
+            self.downloads_slot.set_halign(Align::Fill);
+            if let Some(db) = self.downloads_slot.first_child() {
+                db.set_hexpand(true);
+                db.set_halign(Align::Fill);
             }
         } else {
             self.container.remove_css_class("compact-sidebar");
@@ -238,11 +259,19 @@ impl TabSidebar {
             self.resize_handle.set_visible(true);
             self.collapse_btn.set_hexpand(false);
             self.collapse_btn.set_halign(Align::End);
+            self.bottom_bar.set_orientation(Orientation::Horizontal);
+            self.bottom_spacer.set_visible(true);
             self.sidebar_slot.set_hexpand(false);
             self.sidebar_slot.set_halign(Align::Start);
             if let Some(sb) = self.sidebar_slot.first_child() {
                 sb.set_hexpand(false);
                 sb.set_halign(Align::Start);
+            }
+            self.downloads_slot.set_hexpand(false);
+            self.downloads_slot.set_halign(Align::End);
+            if let Some(db) = self.downloads_slot.first_child() {
+                db.set_hexpand(false);
+                db.set_halign(Align::End);
             }
         }
     }
@@ -255,6 +284,7 @@ impl TabSidebar {
         url_widget: &impl IsA<gtk4::Widget>,
         tab_strip: &GtkBox,
         sidebar_btn: &Button,
+        downloads_btn: &Button,
     ) {
         Self::reparent_to_box(back_btn, &self.nav_slot);
         Self::reparent_to_box(forward_btn, &self.nav_slot);
@@ -268,6 +298,7 @@ impl TabSidebar {
         Self::reparent_to_box(tab_strip, &self.tab_strip_slot);
 
         Self::reparent_to_box(sidebar_btn, &self.sidebar_slot);
+        Self::reparent_to_box(downloads_btn, &self.downloads_slot);
     }
 
     fn reparent_to_box(widget: &impl IsA<gtk4::Widget>, target: &GtkBox) {

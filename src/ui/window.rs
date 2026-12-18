@@ -5,8 +5,8 @@ use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, EventControllerFocus,
     EventControllerKey, EventControllerMotion, GestureClick, HeaderBar, Orientation, Overflow,
-    Overlay, PackType, ProgressBar, PropagationPhase, Revealer, RevealerTransitionType, Stack,
-    WindowControls, WindowHandle, Align, gdk, gio, glib,
+    Overlay, PackType, PositionType, ProgressBar, PropagationPhase, Revealer,
+    RevealerTransitionType, Stack, WindowControls, WindowHandle, Align, gdk, gio, glib,
 };
 use webkit6::prelude::*;
 use webkit6::{NavigationAction, Settings as WebKitSettings, WebView};
@@ -15,11 +15,14 @@ use crate::browser::autocomplete::{
     MAX_SEARCH_SUGGESTIONS, Suggestion, SuggestionKind, collect_local_suggestions,
     fetch_search_suggestions_sync, should_fetch_remote_suggestions,
 };
+use crate::browser::downloads::DownloadManager;
 use crate::browser::tab::{BrowserTab, TabCallbacks};
 use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, TabLayoutMode};
 use crate::ui::autocomplete::AutocompletePopup;
+use crate::ui::downloads_page::DOWNLOADS_PAGE_URL;
+use crate::ui::downloads_popover::DownloadsPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
 use crate::ui::side_panel::{SidePanel, apply_theme};
 use crate::ui::tab_sidebar::TabSidebar;
@@ -203,6 +206,103 @@ headerbar {
     border-radius: 4px;
     background-color: alpha(@window_fg_color, 0.08);
 }
+.downloads-popover contents {
+    padding: 8px;
+    border-radius: 14px;
+}
+.downloads-popover-list {
+    background-color: transparent;
+}
+.download-card {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background-color: alpha(@window_fg_color, 0.05);
+}
+.download-card:hover {
+    background-color: alpha(@window_fg_color, 0.09);
+}
+.download-card-title {
+    font-weight: 600;
+    font-size: 0.92em;
+}
+.download-card-subtitle {
+    font-size: 0.8em;
+    opacity: 0.68;
+}
+.download-action-btn {
+    padding: 4px;
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 6px;
+}
+.download-progress-bar {
+    min-height: 4px;
+    margin-top: 2px;
+}
+.download-progress-bar trough {
+    min-height: 4px;
+    border-radius: 999px;
+}
+.download-progress-bar progress {
+    min-height: 4px;
+    border-radius: 999px;
+}
+.downloads-popover-sep {
+    margin: 2px 0;
+    opacity: 0.4;
+}
+.show-all-downloads-btn {
+    padding: 7px 10px;
+    border-radius: 8px;
+    font-weight: 500;
+}
+.show-all-downloads-btn:hover {
+    background-color: alpha(@window_fg_color, 0.08);
+}
+.downloads-empty-label {
+    opacity: 0.6;
+    font-size: 0.9em;
+}
+.downloads-page {
+    background-color: @window_bg_color;
+}
+.downloads-page-title {
+    font-size: 1.45em;
+    font-weight: 700;
+}
+.downloads-page-search {
+    border: none;
+    border-radius: 8px;
+    background-color: alpha(@window_fg_color, 0.08);
+    box-shadow: none;
+}
+.downloads-page-clear {
+    padding: 6px 14px;
+    border-radius: 8px;
+    background-color: alpha(@window_fg_color, 0.08);
+    font-weight: 600;
+}
+.downloads-page-clear:hover {
+    background-color: alpha(@window_fg_color, 0.13);
+}
+.downloads-page-clear:active {
+    background-color: alpha(@window_fg_color, 0.18);
+}
+.downloads-page-card {
+    padding: 12px 14px;
+    border-radius: 10px;
+    background-color: alpha(@window_fg_color, 0.055);
+}
+.downloads-page-card:hover {
+    background-color: alpha(@window_fg_color, 0.085);
+}
+.downloads-page-toast {
+    padding: 6px 14px;
+    border-radius: 999px;
+    background-color: alpha(@window_fg_color, 0.12);
+    font-size: 0.88em;
+    font-weight: 500;
+}
 .history-list {
     background-color: transparent;
 }
@@ -296,6 +396,9 @@ pub struct BrowserWindow {
     reload_btn: Button,
     new_tab_btn: Button,
     sidebar_btn: Button,
+    downloads_btn: Button,
+    download_manager: DownloadManager,
+    downloads_popover: DownloadsPopover,
     url_entry: Entry,
     url_overlay: Overlay,
     url_box: GtkBox,
@@ -312,6 +415,7 @@ impl BrowserWindow {
     pub fn new(app: &Application, db: Database, initial_settings: AppSettings) -> Self {
         Self::install_css();
         apply_theme(initial_settings.theme);
+        let download_manager = DownloadManager::new(db.clone());
 
         let window = ApplicationWindow::builder()
             .application(app)
@@ -353,6 +457,10 @@ impl BrowserWindow {
 
         let sidebar_btn = Button::from_icon_name("open-menu-symbolic");
         sidebar_btn.set_tooltip_text(Some("Toggle Sidebar (History & Settings)"));
+
+        let downloads_btn = Button::from_icon_name("folder-download-symbolic");
+        downloads_btn.set_tooltip_text(Some("Downloads"));
+        downloads_btn.set_visible(download_manager.has_downloads());
 
         // Centered, non-full-width search/URL bar
         let url_entry = Entry::new();
@@ -416,6 +524,15 @@ impl BrowserWindow {
         let layout_changed_cb: LayoutChangedCallback = Rc::new(RefCell::new(None));
         let toggle_compact_cb: ToggleCompactCallback = Rc::new(RefCell::new(None));
         let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
+
+        let downloads_popover = DownloadsPopover::new(download_manager.clone(), {
+            let open_url_cb = open_url_cb.clone();
+            Rc::new(move || {
+                if let Some(cb) = open_url_cb.borrow().as_ref() {
+                    cb(DOWNLOADS_PAGE_URL);
+                }
+            })
+        });
 
         let side_panel = SidePanel::new(
             db.clone(),
@@ -651,6 +768,9 @@ impl BrowserWindow {
             reload_btn,
             new_tab_btn,
             sidebar_btn,
+            downloads_btn,
+            download_manager,
+            downloads_popover,
             url_entry,
             url_overlay,
             url_box,
@@ -730,6 +850,7 @@ impl BrowserWindow {
 
     pub fn apply_tab_layout(&self, mode: TabLayoutMode) {
         self.autocomplete.hide();
+        self.downloads_popover.unparent();
         let is_vertical = mode == TabLayoutMode::Vertical;
         if is_vertical {
             self.tab_bar_row.set_visible(false);
@@ -747,6 +868,7 @@ impl BrowserWindow {
                 &self.url_box,
                 &self.tab_strip,
                 &self.sidebar_btn,
+                &self.downloads_btn,
             );
             self.stack.set_margin_top(8);
             self.stack.set_margin_start(if self.tab_sidebar.is_compact() {
@@ -772,6 +894,7 @@ impl BrowserWindow {
             Self::detach_from_parent(&self.new_tab_btn);
             Self::detach_from_parent(&self.url_box);
             Self::detach_from_parent(&self.sidebar_btn);
+            Self::detach_from_parent(&self.downloads_btn);
             Self::detach_from_parent(&self.tab_strip);
 
             self.header_bar.pack_start(&self.back_btn);
@@ -787,6 +910,7 @@ impl BrowserWindow {
             self.header_bar.set_title_widget(Some(&self.url_box));
 
             self.header_bar.pack_end(&self.sidebar_btn);
+            self.header_bar.pack_end(&self.downloads_btn);
 
             self.tab_strip.set_orientation(Orientation::Horizontal);
             self.tab_strip.set_homogeneous(true);
@@ -827,31 +951,27 @@ impl BrowserWindow {
         {
             let b = self.clone();
             self.back_btn.connect_clicked(move |_| {
-                if let Some(wv) = b.active_web_view() {
-                    wv.go_back();
-                }
+                b.with_active_tab(|t| t.go_back());
             });
         }
 
         {
             let b = self.clone();
             self.forward_btn.connect_clicked(move |_| {
-                if let Some(wv) = b.active_web_view() {
-                    wv.go_forward();
-                }
+                b.with_active_tab(|t| t.go_forward());
             });
         }
 
         {
             let b = self.clone();
             self.reload_btn.connect_clicked(move |_| {
-                if let Some(wv) = b.active_web_view() {
-                    if wv.is_loading() {
-                        wv.stop_loading();
+                b.with_active_tab(|t| {
+                    if t.is_loading() {
+                        t.stop_loading();
                     } else {
-                        wv.reload();
+                        t.reload();
                     }
-                }
+                });
             });
         }
 
@@ -926,16 +1046,36 @@ impl BrowserWindow {
                     &settings.search_engine,
                     &settings.homepage,
                 );
-                if let Some(wv) = b.active_web_view() {
-                    wv.load_uri(&target);
-                    wv.grab_focus();
-                }
+                b.with_active_tab(|t| {
+                    t.load_uri(&target);
+                    t.content_stack.grab_focus();
+                });
             });
         }
 
         {
             let sp = self.side_panel.clone();
             self.sidebar_btn.connect_clicked(move |_| sp.toggle());
+        }
+
+        {
+            let b = self.clone();
+            self.downloads_btn.connect_clicked(move |btn| {
+                let pos = if b.app_settings.borrow().tab_layout == TabLayoutMode::Vertical {
+                    PositionType::Top
+                } else {
+                    PositionType::Bottom
+                };
+                b.downloads_popover.open_for(btn, pos);
+            });
+        }
+
+        {
+            let btn = self.downloads_btn.clone();
+            let dm = self.download_manager.clone();
+            self.download_manager.subscribe(Rc::new(move || {
+                btn.set_visible(dm.has_downloads());
+            }));
         }
     }
 
@@ -1003,9 +1143,7 @@ impl BrowserWindow {
             add_action(
                 "reload",
                 Rc::new(move || {
-                    if let Some(wv) = b.active_web_view() {
-                        wv.reload();
-                    }
+                    b.with_active_tab(|t| t.reload());
                 }),
             );
         }
@@ -1014,9 +1152,7 @@ impl BrowserWindow {
             add_action(
                 "back",
                 Rc::new(move || {
-                    if let Some(wv) = b.active_web_view() {
-                        wv.go_back();
-                    }
+                    b.with_active_tab(|t| t.go_back());
                 }),
             );
         }
@@ -1025,9 +1161,7 @@ impl BrowserWindow {
             add_action(
                 "forward",
                 Rc::new(move || {
-                    if let Some(wv) = b.active_web_view() {
-                        wv.go_forward();
-                    }
+                    b.with_active_tab(|t| t.go_forward());
                 }),
             );
         }
@@ -1059,6 +1193,10 @@ impl BrowserWindow {
                     }
                 })
             },
+            on_open_new_tab: {
+                let b = self.clone();
+                Rc::new(move |uri| b.open_tab(uri))
+            },
             on_create_web_view: {
                 let b = self.clone();
                 Rc::new(move |parent_wv, nav_action| b.handle_create_web_view(parent_wv, nav_action))
@@ -1072,7 +1210,7 @@ impl BrowserWindow {
         tab.set_layout_mode(is_vertical, is_vertical && self.tab_sidebar.is_compact());
 
         self.tab_strip.append(&tab.tab_widget);
-        self.stack.add_named(&tab.web_view, Some(&tab.stack_name));
+        self.stack.add_named(&tab.content_stack, Some(&tab.stack_name));
         self.tabs.borrow_mut().push(tab);
 
         self.activate_tab(id);
@@ -1080,6 +1218,18 @@ impl BrowserWindow {
     }
 
     pub fn open_tab(&self, uri: &str) {
+        if uri.starts_with(DOWNLOADS_PAGE_URL)
+            && let Some(existing_id) = self
+                .tabs
+                .borrow()
+                .iter()
+                .find(|t| t.current_uri().is_some_and(|u| u.starts_with(DOWNLOADS_PAGE_URL)))
+                .map(|t| t.id)
+        {
+            self.activate_tab(existing_id);
+            return;
+        }
+
         let id = self.next_tab_id.get();
         self.next_tab_id.set(id + 1);
 
@@ -1087,6 +1237,7 @@ impl BrowserWindow {
             id,
             &self.webkit_settings,
             self.db.clone(),
+            &self.download_manager,
             uri,
             self.make_tab_callbacks(),
         );
@@ -1097,7 +1248,13 @@ impl BrowserWindow {
         let id = self.next_tab_id.get();
         self.next_tab_id.set(id + 1);
 
-        let tab = BrowserTab::from_web_view(id, web_view, self.db.clone(), self.make_tab_callbacks());
+        let tab = BrowserTab::from_web_view(
+            id,
+            web_view,
+            self.db.clone(),
+            &self.download_manager,
+            self.make_tab_callbacks(),
+        );
         self.insert_tab(tab)
     }
 
@@ -1153,7 +1310,12 @@ impl BrowserWindow {
                             b.handle_create_web_view(p, nav)
                         })
                     };
-                    let popup = PopupWindow::new(&parent_window, wv.clone(), create_cb);
+                    let open_tab_cb = {
+                        let b = b.clone();
+                        Rc::new(move |uri: &str| b.open_tab(uri))
+                    };
+                    let popup =
+                        PopupWindow::new(&parent_window, wv.clone(), create_cb, open_tab_cb);
                     *target.borrow_mut() = ChildViewTarget::Popup(popup.window.downgrade());
                     popup.present();
                 } else {
@@ -1189,7 +1351,7 @@ impl BrowserWindow {
 
         let removed = tabs.remove(idx);
         self.tab_strip.remove(&removed.tab_widget);
-        self.stack.remove(&removed.web_view);
+        self.stack.remove(&removed.content_stack);
 
         if tabs.is_empty() {
             drop(tabs);
@@ -1210,13 +1372,14 @@ impl BrowserWindow {
         }
     }
 
-    fn active_web_view(&self) -> Option<webkit6::WebView> {
-        let active_id = self.active_tab_id.get()?;
-        self.tabs
-            .borrow()
-            .iter()
-            .find(|t| t.id == active_id)
-            .map(|t| t.web_view.clone())
+    fn with_active_tab(&self, f: impl FnOnce(&BrowserTab)) {
+        let Some(active_id) = self.active_tab_id.get() else {
+            return;
+        };
+        let tabs = self.tabs.borrow();
+        if let Some(tab) = tabs.iter().find(|t| t.id == active_id) {
+            f(tab);
+        }
     }
 
     fn sync_chrome_to_active_tab(&self) {
@@ -1228,11 +1391,10 @@ impl BrowserWindow {
             return;
         };
 
-        let wv = &tab.web_view;
-        self.back_btn.set_sensitive(wv.can_go_back());
-        self.forward_btn.set_sensitive(wv.can_go_forward());
+        self.back_btn.set_sensitive(tab.can_go_back());
+        self.forward_btn.set_sensitive(tab.can_go_forward());
 
-        if wv.is_loading() {
+        if tab.is_loading() {
             self.reload_btn.set_icon_name("process-stop-symbolic");
             self.reload_btn.set_tooltip_text(Some("Stop"));
         } else {
@@ -1240,8 +1402,8 @@ impl BrowserWindow {
             self.reload_btn.set_tooltip_text(Some("Reload (Ctrl+R)"));
         }
 
-        let progress = wv.estimated_load_progress();
-        if wv.is_loading() && progress > 0.0 && progress < 1.0 {
+        let progress = tab.estimated_load_progress();
+        if tab.is_loading() && progress > 0.0 && progress < 1.0 {
             self.progress_bar.set_fraction(progress);
             self.progress_bar.set_visible(true);
         } else {
@@ -1249,9 +1411,9 @@ impl BrowserWindow {
         }
 
         if !self.url_entry_is_focused()
-            && let Some(uri) = wv.uri()
+            && let Some(uri) = tab.current_uri()
         {
-            self.set_url_text_silently(uri.as_str());
+            self.set_url_text_silently(&uri);
         }
 
         let title = tab.display_title();
@@ -1272,16 +1434,16 @@ impl BrowserWindow {
         match suggestion.kind {
             SuggestionKind::OpenTab { tab_id } => {
                 self.activate_tab(tab_id);
-                if let Some(wv) = self.active_web_view() {
-                    wv.grab_focus();
-                }
+                self.with_active_tab(|t| {
+                    t.content_stack.grab_focus();
+                });
             }
             SuggestionKind::History | SuggestionKind::SearchQuery => {
                 self.set_url_text_silently(&suggestion.url);
-                if let Some(wv) = self.active_web_view() {
-                    wv.load_uri(&suggestion.url);
-                    wv.grab_focus();
-                }
+                self.with_active_tab(|t| {
+                    t.load_uri(&suggestion.url);
+                    t.content_stack.grab_focus();
+                });
             }
         }
     }
@@ -1293,7 +1455,7 @@ impl BrowserWindow {
             .map(|t| crate::browser::autocomplete::OpenTabCandidate {
                 id: t.id,
                 title: t.display_title(),
-                url: t.web_view.uri().map(|u| u.to_string()).unwrap_or_default(),
+                url: t.current_uri().unwrap_or_default(),
             })
             .collect()
     }

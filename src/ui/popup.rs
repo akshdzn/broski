@@ -8,7 +8,7 @@ use gtk4::{
 use webkit6::prelude::*;
 use webkit6::WebView;
 
-use crate::browser::tab::CreateWebViewCallback;
+use crate::browser::tab::{CreateWebViewCallback, connect_middle_click_new_tab};
 
 /// Determines whether a newly created `WebView` should open as a dedicated
 /// popup window rather than a browser tab, based on its `WindowProperties`.
@@ -67,6 +67,7 @@ impl PopupWindow {
         parent_window: &impl IsA<Window>,
         web_view: WebView,
         on_create_web_view: CreateWebViewCallback,
+        on_open_new_tab: Rc<dyn Fn(&str)>,
     ) -> Self {
         let (width, height, is_fullscreen) = if let Some(props) = web_view.window_properties() {
             let geom = props.geometry();
@@ -247,6 +248,7 @@ impl PopupWindow {
         }
 
         web_view.connect_create(move |wv, nav_action| on_create_web_view(wv, nav_action));
+        connect_middle_click_new_tab(&web_view, on_open_new_tab);
 
         if let Some(props) = web_view.window_properties() {
             let win_weak = window.downgrade();

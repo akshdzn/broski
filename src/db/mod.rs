@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gtk4::glib;
 use rusqlite::{Connection, params};
 
-use models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
+use models::{AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, TabLayoutMode, ThemeMode};
 
 #[derive(Clone)]
 pub struct Database {
@@ -65,6 +65,21 @@ impl Database {
                 key   TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS downloads_list (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                url              TEXT NOT NULL,
+                filename         TEXT NOT NULL,
+                destination_path TEXT NOT NULL,
+                total_bytes      INTEGER NOT NULL DEFAULT 0,
+                received_bytes   INTEGER NOT NULL DEFAULT 0,
+                status           TEXT NOT NULL DEFAULT 'in_progress',
+                error_message    TEXT,
+                created_at       INTEGER NOT NULL,
+                updated_at       INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_downloads_created_at
+                ON downloads_list(created_at DESC, id DESC);
             ",
         )
     }
@@ -305,6 +320,150 @@ impl Database {
         }
         tx.commit()
     }
+
+    pub fn insert_download(
+        &self,
+        url: &str,
+        filename: &str,
+        destination_path: &str,
+        total_bytes: i64,
+    ) -> rusqlite::Result<i64> {
+        let conn = self.conn.borrow();
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "INSERT INTO downloads_list
+                (url, filename, destination_path, total_bytes, received_bytes, status, error_message, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 'in_progress', NULL, ?5, ?5)",
+            params![url, filename, destination_path, total_bytes.max(0), now],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn update_download_progress(
+        &self,
+        id: i64,
+        received_bytes: i64,
+        total_bytes: i64,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "UPDATE downloads_list
+             SET received_bytes = ?1,
+                 total_bytes = CASE WHEN ?2 > 0 THEN ?2 ELSE total_bytes END,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![received_bytes.max(0), total_bytes.max(0), now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_download_status(
+        &self,
+        id: i64,
+        status: DownloadStatus,
+        error_message: Option<&str>,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "UPDATE downloads_list
+             SET status = ?1, error_message = ?2, updated_at = ?3
+             WHERE id = ?4",
+            params![status.as_str(), error_message, now, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_download(&self, id: i64) -> rusqlite::Result<Option<DownloadEntry>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT id, url, filename, destination_path, total_bytes, received_bytes,
+                    status, error_message, created_at, updated_at
+             FROM downloads_list
+             WHERE id = ?1",
+        )?;
+        let mut rows = stmt.query_map(params![id], Self::map_download_row)?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_downloads(&self, query: &str, limit: usize) -> rusqlite::Result<Vec<DownloadEntry>> {
+        let conn = self.conn.borrow();
+        let trimmed = query.trim();
+        let limit_i64 = limit as i64;
+
+        let mut stmt = if trimmed.is_empty() {
+            conn.prepare(
+                "SELECT id, url, filename, destination_path, total_bytes, received_bytes,
+                        status, error_message, created_at, updated_at
+                 FROM downloads_list
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT id, url, filename, destination_path, total_bytes, received_bytes,
+                        status, error_message, created_at, updated_at
+                 FROM downloads_list
+                 WHERE filename LIKE ?1 OR url LIKE ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2",
+            )?
+        };
+
+        let rows = if trimmed.is_empty() {
+            stmt.query_map(params![limit_i64], Self::map_download_row)?
+        } else {
+            let pattern = format!("%{trimmed}%");
+            stmt.query_map(params![pattern, limit_i64], Self::map_download_row)?
+        };
+        rows.collect()
+    }
+
+    pub fn has_downloads(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.borrow();
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM downloads_list", [], |row| row.get(0))?;
+        Ok(count > 0)
+    }
+
+    pub fn clear_inactive_downloads(&self) -> rusqlite::Result<usize> {
+        let conn = self.conn.borrow();
+        conn.execute(
+            "DELETE FROM downloads_list WHERE status != 'in_progress'",
+            [],
+        )
+    }
+
+    pub fn mark_interrupted_downloads_failed(&self) -> rusqlite::Result<usize> {
+        let conn = self.conn.borrow();
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "UPDATE downloads_list
+             SET status = 'failed', error_message = 'Interrupted', updated_at = ?1
+             WHERE status = 'in_progress'",
+            params![now],
+        )
+    }
+
+    fn map_download_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadEntry> {
+        let status_str: String = row.get(6)?;
+        Ok(DownloadEntry {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            filename: row.get(2)?,
+            destination_path: row.get(3)?,
+            total_bytes: row.get(4)?,
+            received_bytes: row.get(5)?,
+            status: DownloadStatus::from_str_lossy(&status_str),
+            error_message: row.get(7)?,
+            created_at: row.get(8)?,
+            updated_at: row.get(9)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -376,5 +535,58 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].url, "https://example.com");
         assert_eq!(all[1].url, "https://rust-lang.org");
+    }
+
+    #[test]
+    fn downloads_list_crud_search_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(!db.has_downloads().unwrap());
+
+        let id1 = db
+            .insert_download(
+                "https://example.com/archive.tar.gz",
+                "archive.tar.gz",
+                "/tmp/archive.tar.gz",
+                1000,
+            )
+            .unwrap();
+        let id2 = db
+            .insert_download(
+                "https://rust-lang.org/installer.sh",
+                "installer.sh",
+                "/tmp/installer.sh",
+                0,
+            )
+            .unwrap();
+
+        assert!(db.has_downloads().unwrap());
+
+        db.update_download_progress(id1, 500, 1000).unwrap();
+        db.update_download_status(id1, DownloadStatus::Completed, None)
+            .unwrap();
+
+        let entry1 = db.get_download(id1).unwrap().unwrap();
+        assert_eq!(entry1.received_bytes, 500);
+        assert_eq!(entry1.total_bytes, 1000);
+        assert_eq!(entry1.status, DownloadStatus::Completed);
+
+        let filtered = db.list_downloads("installer", 50).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, id2);
+
+        // Clear inactive removes Completed (id1) but keeps InProgress (id2)
+        db.clear_inactive_downloads().unwrap();
+        let remaining = db.list_downloads("", 50).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, id2);
+
+        // Startup recovery marks in_progress as failed, then clear removes it
+        db.mark_interrupted_downloads_failed().unwrap();
+        assert_eq!(
+            db.get_download(id2).unwrap().unwrap().status,
+            DownloadStatus::Failed
+        );
+        db.clear_inactive_downloads().unwrap();
+        assert!(!db.has_downloads().unwrap());
     }
 }
