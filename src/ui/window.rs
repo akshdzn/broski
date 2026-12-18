@@ -4,9 +4,9 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, EventControllerFocus,
-    EventControllerKey, EventControllerMotion, GestureClick, HeaderBar, Orientation, Overflow,
-    Overlay, PackType, PositionType, ProgressBar, PropagationPhase, Revealer,
-    RevealerTransitionType, Stack, WindowControls, WindowHandle, Align, gdk, gio, glib,
+    EventControllerKey, EventControllerLegacy, EventControllerMotion, GestureClick, HeaderBar,
+    Orientation, Overflow, Overlay, PackType, PositionType, ProgressBar, PropagationPhase,
+    Revealer, RevealerTransitionType, Stack, WindowControls, WindowHandle, Align, gdk, gio, glib,
 };
 use webkit6::prelude::*;
 use webkit6::{NavigationAction, Settings as WebKitSettings, WebView};
@@ -1015,6 +1015,40 @@ impl BrowserWindow {
                 _ => glib::Propagation::Proceed,
             });
             self.url_entry.add_controller(key_ctrl);
+        }
+
+        {
+            let b = self.clone();
+            let was_focused = Rc::new(Cell::new(false));
+            let legacy_ctrl = EventControllerLegacy::new();
+            legacy_ctrl.set_propagation_phase(PropagationPhase::Capture);
+            let entry_weak = self.url_entry.downgrade();
+            legacy_ctrl.connect_event(move |_, event| {
+                if let Some(btn_ev) = event.downcast_ref::<gdk::ButtonEvent>()
+                    && btn_ev.button() == gdk::BUTTON_PRIMARY
+                {
+                    match event.event_type() {
+                        gdk::EventType::ButtonPress => {
+                            was_focused.set(b.url_entry_is_focused());
+                        }
+                        gdk::EventType::ButtonRelease => {
+                            if !was_focused.get() {
+                                let entry_weak = entry_weak.clone();
+                                glib::idle_add_local_once(move || {
+                                    if let Some(entry) = entry_weak.upgrade()
+                                        && entry.selection_bounds().is_none()
+                                    {
+                                        entry.select_region(0, -1);
+                                    }
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+            self.url_entry.add_controller(legacy_ctrl);
         }
 
         {
