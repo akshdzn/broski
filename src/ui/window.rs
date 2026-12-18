@@ -306,6 +306,12 @@ impl BrowserWindow {
         webkit_settings.set_enable_javascript(initial_settings.enable_javascript);
         webkit_settings.set_enable_developer_extras(initial_settings.enable_developer_extras);
 
+        if let Some(session) = webkit6::NetworkSession::default()
+            && let Some(data_manager) = session.website_data_manager()
+        {
+            data_manager.set_favicons_enabled(true);
+        }
+
         // 1. Integrated Titlebar + Top Toolbar (Safari-style)
         let header_bar = HeaderBar::new();
         header_bar.set_show_title_buttons(true);

@@ -24,6 +24,7 @@ pub struct BrowserTab {
     pub stack_name: String,
     pub web_view: WebView,
     pub tab_widget: GtkBox,
+    select_content: GtkBox,
     icon_image: Image,
     title_label: Label,
     close_btn: Button,
@@ -220,6 +221,7 @@ impl BrowserTab {
             stack_name,
             web_view,
             tab_widget,
+            select_content,
             icon_image,
             title_label,
             close_btn,
@@ -238,16 +240,19 @@ impl BrowserTab {
     pub fn set_layout_mode(&self, vertical: bool, compact: bool) {
         if vertical {
             self.tab_widget.add_css_class("vertical-tab");
+            self.select_content.set_halign(Align::Fill);
             self.icon_image.set_visible(true);
             if compact {
                 self.tab_widget.add_css_class("compact-tab");
                 self.title_label.set_visible(false);
+                self.title_label.set_hexpand(false);
                 self.close_btn.set_visible(false);
                 self.icon_image.set_halign(Align::Center);
                 self.icon_image.set_hexpand(true);
             } else {
                 self.tab_widget.remove_css_class("compact-tab");
                 self.title_label.set_visible(true);
+                self.title_label.set_hexpand(true);
                 self.title_label.set_xalign(0.0);
                 self.close_btn.set_visible(true);
                 self.icon_image.set_halign(Align::Start);
@@ -256,9 +261,13 @@ impl BrowserTab {
         } else {
             self.tab_widget.remove_css_class("vertical-tab");
             self.tab_widget.remove_css_class("compact-tab");
-            self.icon_image.set_visible(false);
+            self.select_content.set_halign(Align::Center);
+            self.icon_image.set_visible(true);
+            self.icon_image.set_halign(Align::Start);
+            self.icon_image.set_hexpand(false);
             self.title_label.set_visible(true);
-            self.title_label.set_xalign(0.5);
+            self.title_label.set_hexpand(false);
+            self.title_label.set_xalign(0.0);
             self.close_btn.set_visible(true);
         }
     }

@@ -1,9 +1,10 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, InterfaceColorScheme, Label,
+    Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, Image, InterfaceColorScheme, Label,
     ListItem, ListView, NoSelection, Orientation, Overflow, PolicyType, Revealer,
     RevealerTransitionType, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack,
     StackSwitcher, Switch, gio, glib, pango,
@@ -198,142 +199,215 @@ impl SidePanel {
         let store = gio::ListStore::new::<glib::BoxedAnyObject>();
         let selection = NoSelection::new(Some(store.clone()));
         let factory = SignalListItemFactory::new();
+        let next_row_id = Rc::new(Cell::new(0u64));
+        let cancellables: Rc<RefCell<HashMap<String, gio::Cancellable>>> =
+            Rc::new(RefCell::new(HashMap::new()));
 
-        factory.connect_setup(|_, obj| {
-            let Some(list_item) = obj.downcast_ref::<ListItem>() else {
-                return;
-            };
+        {
+            let next_row_id = next_row_id.clone();
+            factory.connect_setup(move |_, obj| {
+                let Some(list_item) = obj.downcast_ref::<ListItem>() else {
+                    return;
+                };
 
-            let wrapper = GtkBox::new(Orientation::Vertical, 0);
+                let wrapper = GtkBox::new(Orientation::Vertical, 0);
 
-            // 1. Date header
-            let date_lbl = Label::new(None);
-            date_lbl.set_halign(Align::Center);
-            date_lbl.set_xalign(0.5);
-            date_lbl.add_css_class("history-date-header");
-            date_lbl.set_visible(false);
+                // 1. Date header
+                let date_lbl = Label::new(None);
+                date_lbl.set_halign(Align::Center);
+                date_lbl.set_xalign(0.5);
+                date_lbl.add_css_class("history-date-header");
+                date_lbl.set_visible(false);
 
-            // 2. Vertical time-gap line (> 1h apart)
-            let gap_box = GtkBox::new(Orientation::Vertical, 0);
-            gap_box.set_halign(Align::Center);
-            gap_box.add_css_class("history-time-gap");
-            let gap_line = GtkBox::new(Orientation::Vertical, 0);
-            gap_line.set_size_request(2, 16);
-            gap_line.set_halign(Align::Center);
-            gap_line.add_css_class("history-time-gap-line");
-            gap_box.append(&gap_line);
-            gap_box.set_visible(false);
+                // 2. Vertical time-gap line (> 1h apart)
+                let gap_box = GtkBox::new(Orientation::Vertical, 0);
+                gap_box.set_halign(Align::Center);
+                gap_box.add_css_class("history-time-gap");
+                let gap_line = GtkBox::new(Orientation::Vertical, 0);
+                gap_line.set_size_request(2, 16);
+                gap_line.set_halign(Align::Center);
+                gap_line.add_css_class("history-time-gap-line");
+                gap_box.append(&gap_line);
+                gap_box.set_visible(false);
 
-            // 3. History card
-            let card_box = GtkBox::new(Orientation::Vertical, 4);
-            card_box.add_css_class("history-card");
+                // 3. History card
+                let card_box = GtkBox::new(Orientation::Vertical, 4);
+                let row_id = next_row_id.get();
+                next_row_id.set(row_id + 1);
+                card_box.set_widget_name(&row_id.to_string());
+                card_box.add_css_class("history-card");
 
-            let title_lbl = Label::new(None);
-            title_lbl.set_xalign(0.0);
-            title_lbl.set_ellipsize(pango::EllipsizeMode::End);
-            title_lbl.add_css_class("history-card-title");
+                let header_row = GtkBox::new(Orientation::Horizontal, 6);
+                let favicon_img = Image::from_icon_name("web-browser-symbolic");
+                favicon_img.set_pixel_size(16);
+                favicon_img.set_valign(Align::Center);
+                favicon_img.add_css_class("history-card-favicon");
 
-            let meta_box = GtkBox::new(Orientation::Horizontal, 8);
-            let url_lbl = Label::new(None);
-            url_lbl.set_xalign(0.0);
-            url_lbl.set_hexpand(true);
-            url_lbl.set_ellipsize(pango::EllipsizeMode::End);
-            url_lbl.add_css_class("dim-label");
-            url_lbl.add_css_class("history-card-url");
+                let title_lbl = Label::new(None);
+                title_lbl.set_xalign(0.0);
+                title_lbl.set_hexpand(true);
+                title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                title_lbl.add_css_class("history-card-title");
 
-            let time_lbl = Label::new(None);
-            time_lbl.add_css_class("dim-label");
-            time_lbl.add_css_class("history-card-time");
+                header_row.append(&favicon_img);
+                header_row.append(&title_lbl);
 
-            meta_box.append(&url_lbl);
-            meta_box.append(&time_lbl);
-            card_box.append(&title_lbl);
-            card_box.append(&meta_box);
-            card_box.set_visible(false);
+                let meta_box = GtkBox::new(Orientation::Horizontal, 8);
+                let url_lbl = Label::new(None);
+                url_lbl.set_xalign(0.0);
+                url_lbl.set_hexpand(true);
+                url_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                url_lbl.add_css_class("dim-label");
+                url_lbl.add_css_class("history-card-url");
 
-            // 4. Empty state label
-            let empty_lbl = Label::new(Some("No history entries"));
-            empty_lbl.set_halign(Align::Center);
-            empty_lbl.set_margin_top(24);
-            empty_lbl.set_margin_bottom(24);
-            empty_lbl.add_css_class("dim-label");
-            empty_lbl.set_visible(false);
+                let time_lbl = Label::new(None);
+                time_lbl.add_css_class("dim-label");
+                time_lbl.add_css_class("history-card-time");
 
-            wrapper.append(&date_lbl);
-            wrapper.append(&gap_box);
-            wrapper.append(&card_box);
-            wrapper.append(&empty_lbl);
-            list_item.set_child(Some(&wrapper));
-        });
+                meta_box.append(&url_lbl);
+                meta_box.append(&time_lbl);
+                card_box.append(&header_row);
+                card_box.append(&meta_box);
+                card_box.set_visible(false);
 
-        factory.connect_bind(|_, obj| {
-            let Some(list_item) = obj.downcast_ref::<ListItem>() else {
-                return;
-            };
-            let Some(boxed) = list_item
-                .item()
-                .and_then(|i| i.downcast::<glib::BoxedAnyObject>().ok())
-            else {
-                return;
-            };
-            let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
-                return;
-            };
+                // 4. Empty state label
+                let empty_lbl = Label::new(Some("No history entries"));
+                empty_lbl.set_halign(Align::Center);
+                empty_lbl.set_margin_top(24);
+                empty_lbl.set_margin_bottom(24);
+                empty_lbl.add_css_class("dim-label");
+                empty_lbl.set_visible(false);
 
-            let date_lbl = wrapper.first_child().and_downcast::<Label>().unwrap();
-            let gap_box = date_lbl.next_sibling().and_downcast::<GtkBox>().unwrap();
-            let card_box = gap_box.next_sibling().and_downcast::<GtkBox>().unwrap();
-            let empty_lbl = card_box.next_sibling().and_downcast::<Label>().unwrap();
+                wrapper.append(&date_lbl);
+                wrapper.append(&gap_box);
+                wrapper.append(&card_box);
+                wrapper.append(&empty_lbl);
+                list_item.set_child(Some(&wrapper));
+            });
+        }
 
-            date_lbl.set_visible(false);
-            gap_box.set_visible(false);
-            card_box.set_visible(false);
-            empty_lbl.set_visible(false);
+        {
+            let cancellables = cancellables.clone();
+            factory.connect_bind(move |_, obj| {
+                let Some(list_item) = obj.downcast_ref::<ListItem>() else {
+                    return;
+                };
+                let Some(boxed) = list_item
+                    .item()
+                    .and_then(|i| i.downcast::<glib::BoxedAnyObject>().ok())
+                else {
+                    return;
+                };
+                let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
+                    return;
+                };
 
-            let item = boxed.borrow::<HistoryTimelineItem>();
-            match &*item {
-                HistoryTimelineItem::DateHeader(label) => {
-                    date_lbl.set_text(label);
-                    date_lbl.set_visible(true);
-                    list_item.set_activatable(false);
-                    list_item.set_selectable(false);
+                let date_lbl = wrapper.first_child().and_downcast::<Label>().unwrap();
+                let gap_box = date_lbl.next_sibling().and_downcast::<GtkBox>().unwrap();
+                let card_box = gap_box.next_sibling().and_downcast::<GtkBox>().unwrap();
+                let empty_lbl = card_box.next_sibling().and_downcast::<Label>().unwrap();
+
+                date_lbl.set_visible(false);
+                gap_box.set_visible(false);
+                card_box.set_visible(false);
+                empty_lbl.set_visible(false);
+
+                let row_key = card_box.widget_name().to_string();
+                if let Some(prev) = cancellables.borrow_mut().remove(&row_key) {
+                    prev.cancel();
                 }
-                HistoryTimelineItem::TimeGap => {
-                    gap_box.set_visible(true);
-                    list_item.set_activatable(false);
-                    list_item.set_selectable(false);
-                }
-                HistoryTimelineItem::Entry(entry) => {
-                    let title_lbl = card_box.first_child().and_downcast::<Label>().unwrap();
-                    let meta_box = title_lbl.next_sibling().and_downcast::<GtkBox>().unwrap();
-                    let url_lbl = meta_box.first_child().and_downcast::<Label>().unwrap();
-                    let time_lbl = url_lbl.next_sibling().and_downcast::<Label>().unwrap();
 
-                    let display_title = if entry.title.is_empty() {
-                        entry.url.as_str()
-                    } else {
-                        entry.title.as_str()
-                    };
-                    title_lbl.set_text(display_title);
-                    url_lbl.set_text(&entry.url);
+                let item = boxed.borrow::<HistoryTimelineItem>();
+                match &*item {
+                    HistoryTimelineItem::DateHeader(label) => {
+                        date_lbl.set_text(label);
+                        date_lbl.set_visible(true);
+                        list_item.set_activatable(false);
+                        list_item.set_selectable(false);
+                    }
+                    HistoryTimelineItem::TimeGap => {
+                        gap_box.set_visible(true);
+                        list_item.set_activatable(false);
+                        list_item.set_selectable(false);
+                    }
+                    HistoryTimelineItem::Entry(entry) => {
+                        let header_row = card_box.first_child().and_downcast::<GtkBox>().unwrap();
+                        let favicon_img = header_row.first_child().and_downcast::<Image>().unwrap();
+                        let title_lbl = favicon_img.next_sibling().and_downcast::<Label>().unwrap();
+                        let meta_box = header_row.next_sibling().and_downcast::<GtkBox>().unwrap();
+                        let url_lbl = meta_box.first_child().and_downcast::<Label>().unwrap();
+                        let time_lbl = url_lbl.next_sibling().and_downcast::<Label>().unwrap();
 
-                    let time_str = glib::DateTime::from_unix_local(entry.visited_at)
-                        .and_then(|dt| dt.format("%H:%M"))
-                        .map(|s| s.to_string())
-                        .unwrap_or_default();
-                    time_lbl.set_text(&time_str);
+                        favicon_img.set_icon_name(Some("web-browser-symbolic"));
+                        if let Some(favicon_db) = webkit6::NetworkSession::default()
+                            .and_then(|s| s.website_data_manager())
+                            .and_then(|dm| dm.favicon_database())
+                        {
+                            let cancellable = gio::Cancellable::new();
+                            cancellables
+                                .borrow_mut()
+                                .insert(row_key, cancellable.clone());
+                            let cancellable_check = cancellable.clone();
+                            let favicon_img_ref = favicon_img.clone();
+                            favicon_db.favicon(&entry.url, Some(&cancellable), move |res| {
+                                if cancellable_check.is_cancelled() {
+                                    return;
+                                }
+                                if let Ok(texture) = res {
+                                    favicon_img_ref.set_paintable(Some(&texture));
+                                }
+                            });
+                        }
 
-                    card_box.set_visible(true);
-                    list_item.set_activatable(true);
-                    list_item.set_selectable(false);
+                        let display_title = if entry.title.is_empty() {
+                            entry.url.as_str()
+                        } else {
+                            entry.title.as_str()
+                        };
+                        title_lbl.set_text(display_title);
+                        url_lbl.set_text(&entry.url);
+
+                        let time_str = glib::DateTime::from_unix_local(entry.visited_at)
+                            .and_then(|dt| dt.format("%H:%M"))
+                            .map(|s| s.to_string())
+                            .unwrap_or_default();
+                        time_lbl.set_text(&time_str);
+
+                        card_box.set_visible(true);
+                        list_item.set_activatable(true);
+                        list_item.set_selectable(false);
+                    }
+                    HistoryTimelineItem::Empty => {
+                        empty_lbl.set_visible(true);
+                        list_item.set_activatable(false);
+                        list_item.set_selectable(false);
+                    }
                 }
-                HistoryTimelineItem::Empty => {
-                    empty_lbl.set_visible(true);
-                    list_item.set_activatable(false);
-                    list_item.set_selectable(false);
+            });
+        }
+
+        {
+            let cancellables = cancellables.clone();
+            factory.connect_unbind(move |_, obj| {
+                let Some(list_item) = obj.downcast_ref::<ListItem>() else {
+                    return;
+                };
+                let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
+                    return;
+                };
+                if let Some(card_box) = wrapper
+                    .first_child()
+                    .and_then(|w| w.next_sibling())
+                    .and_then(|w| w.next_sibling())
+                    .and_then(|w| w.downcast::<GtkBox>().ok())
+                {
+                    let row_key = card_box.widget_name().to_string();
+                    if let Some(prev) = cancellables.borrow_mut().remove(&row_key) {
+                        prev.cancel();
+                    }
                 }
-            }
-        });
+            });
+        }
 
         let list_view = ListView::new(Some(selection), Some(factory));
         list_view.set_single_click_activate(true);
@@ -382,6 +456,12 @@ impl SidePanel {
             clear_btn.connect_clicked(move |_| {
                 if let Err(err) = db.clear_history() {
                     eprintln!("Failed to clear history: {err}");
+                }
+                if let Some(favicon_db) = webkit6::NetworkSession::default()
+                    .and_then(|s| s.website_data_manager())
+                    .and_then(|dm| dm.favicon_database())
+                {
+                    favicon_db.clear();
                 }
                 populate(search_entry.text().as_str());
             });
