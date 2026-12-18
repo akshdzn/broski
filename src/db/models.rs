@@ -32,11 +32,35 @@ impl ThemeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabLayoutMode {
+    #[default]
+    Vertical,
+    Horizontal,
+}
+
+impl TabLayoutMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vertical => "vertical",
+            Self::Horizontal => "horizontal",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "horizontal" => Self::Horizontal,
+            _ => Self::Vertical,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub homepage: String,
     pub search_engine: String,
     pub theme: ThemeMode,
+    pub tab_layout: TabLayoutMode,
     pub enable_javascript: bool,
     pub enable_developer_extras: bool,
 }
@@ -47,6 +71,7 @@ impl Default for AppSettings {
             homepage: "https://duckduckgo.com".to_string(),
             search_engine: "https://duckduckgo.com/?q=%s".to_string(),
             theme: ThemeMode::Device,
+            tab_layout: TabLayoutMode::Vertical,
             enable_javascript: true,
             enable_developer_extras: false,
         }

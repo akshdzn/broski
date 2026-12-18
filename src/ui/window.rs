@@ -3,8 +3,10 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, HeaderBar,
-    Orientation, Overflow, ProgressBar, Stack, gdk, gio,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
+    EventControllerMotion, HeaderBar, Orientation, Overflow, Overlay, PackType, ProgressBar,
+    PropagationPhase, Revealer, RevealerTransitionType, Stack, WindowControls, WindowHandle,
+    gdk, gio,
 };
 use webkit6::Settings as WebKitSettings;
 use webkit6::prelude::*;
@@ -12,8 +14,9 @@ use webkit6::prelude::*;
 use crate::browser::tab::{BrowserTab, TabCallbacks};
 use crate::browser::url::normalize_input;
 use crate::db::Database;
-use crate::db::models::AppSettings;
+use crate::db::models::{AppSettings, TabLayoutMode};
 use crate::ui::side_panel::{SidePanel, apply_theme};
+use crate::ui::tab_sidebar::TabSidebar;
 
 const BROWSER_CSS: &str = "
 window.csd {
@@ -28,24 +31,25 @@ headerbar {
     border-bottom: none;
 }
 .tab-strip-row {
-    padding: 0 6px 4px 6px;
+    padding: 0 8px;
     background-color: @window_bg_color;
     border: none;
 }
 .browser-tab {
     padding: 2px 6px;
-    border-radius: 6px;
-    background-color: @window_bg_color;
+    border-radius: 8px;
+    background-color: transparent;
     border: none;
     opacity: 0.65;
 }
+.browser-tab:hover {
+    background-color: alpha(white, 0.03);
+    opacity: 0.85;
+}
 .browser-tab.active-tab {
-    background-color: @window_bg_color;
+    background-color: alpha(white, 0.05);
     font-weight: bold;
     opacity: 1.0;
-}
-.browser-tab:last-child .tab-sep {
-    opacity: 0;
 }
 .tab-title-btn,
 .tab-title-btn:hover,
@@ -60,13 +64,117 @@ headerbar {
 .side-panel {
     background-color: @window_bg_color;
     border: none;
+    padding: 8px 8px 8px 0;
 }
 .webview-stack {
     border-radius: 8px;
 }
+.tab-sidebar {
+    background-color: @window_bg_color;
+    padding: 8px 0 8px 8px;
+}
+.tab-sidebar button {
+    background: none;
+    background-color: transparent;
+    box-shadow: none;
+}
+.tab-sidebar button:hover {
+    background-color: alpha(@window_fg_color, 0.08);
+}
+.tab-sidebar button:active {
+    background-color: alpha(@window_fg_color, 0.14);
+}
+.tab-sidebar.compact-sidebar {
+    padding: 8px;
+}
+.tab-sidebar.compact-sidebar button {
+    padding: 8px 0;
+    min-width: 0;
+    min-height: 0;
+}
+.browser-tab.vertical-tab {
+    padding: 5px 8px;
+    margin: 0;
+    min-height: 0;
+    border-radius: 8px;
+    background-color: transparent;
+    opacity: 0.78;
+}
+.browser-tab.vertical-tab button {
+    padding: 3px;
+    min-height: 0;
+    min-width: 0;
+}
+.browser-tab.vertical-tab .tab-title-btn {
+    padding: 0;
+    min-height: 0;
+}
+.browser-tab.vertical-tab:hover {
+    background-color: alpha(@window_fg_color, 0.06);
+    opacity: 0.95;
+}
+.browser-tab.vertical-tab.active-tab {
+    background-color: alpha(@window_fg_color, 0.12);
+    font-weight: bold;
+    opacity: 1.0;
+}
+.browser-tab.compact-tab {
+    padding: 8px 0;
+    margin: 0;
+}
+.new-tab-vertical-btn {
+    padding: 6px 8px;
+    min-height: 0;
+    border-radius: 8px;
+    opacity: 0.75;
+}
+.new-tab-vertical-btn:hover {
+    background-color: alpha(@window_fg_color, 0.06);
+    opacity: 1.0;
+}
+.floating-window-controls {
+    background-color: @window_bg_color;
+    border-top-right-radius: 16px;
+    border-bottom-left-radius: 10px;
+    border-bottom-right-radius: 0;
+    padding: 6px 8px;
+    margin-top: 0;
+    margin-right: 0;
+    box-shadow: none;
+}
+.floating-window-controls windowcontrols button {
+    background: none;
+    background-color: transparent;
+    box-shadow: none;
+}
+.floating-window-controls windowcontrols button:hover {
+    background-color: alpha(@window_fg_color, 0.12);
+}
+.floating-window-controls windowcontrols button:active {
+    background-color: alpha(@window_fg_color, 0.18);
+}
+.url-overlay {
+    border-radius: 6px;
+}
+.url-progress-bar {
+    min-height: 2px;
+    margin: 0;
+}
+.url-progress-bar trough {
+    min-height: 2px;
+    border-radius: 0;
+    background-color: transparent;
+}
+.url-progress-bar progress {
+    min-height: 2px;
+    border-radius: 0;
+}
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
+type LayoutChangedCallback = Rc<RefCell<Option<Rc<dyn Fn(TabLayoutMode)>>>>;
+type ToggleCompactCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 #[derive(Clone)]
 pub struct BrowserWindow {
@@ -74,13 +182,21 @@ pub struct BrowserWindow {
     db: Database,
     app_settings: Rc<RefCell<AppSettings>>,
     webkit_settings: WebKitSettings,
+    header_bar: HeaderBar,
+    empty_titlebar: GtkBox,
+    tab_bar_row: GtkBox,
     tab_strip: GtkBox,
+    tab_sidebar: TabSidebar,
+    window_controls_revealer: Revealer,
     stack: Stack,
     side_panel: SidePanel,
     back_btn: Button,
     forward_btn: Button,
     reload_btn: Button,
+    new_tab_btn: Button,
+    sidebar_btn: Button,
     url_entry: Entry,
+    url_overlay: Overlay,
     progress_bar: ProgressBar,
     tabs: Rc<RefCell<Vec<BrowserTab>>>,
     active_tab_id: Rc<Cell<Option<u64>>>,
@@ -107,6 +223,9 @@ impl BrowserWindow {
         let header_bar = HeaderBar::new();
         header_bar.set_show_title_buttons(true);
 
+        let empty_titlebar = GtkBox::new(Orientation::Horizontal, 0);
+        empty_titlebar.set_visible(false);
+
         let back_btn = Button::from_icon_name("go-previous-symbolic");
         back_btn.set_tooltip_text(Some("Back (Alt+Left)"));
         back_btn.set_sensitive(false);
@@ -124,24 +243,14 @@ impl BrowserWindow {
         let sidebar_btn = Button::from_icon_name("open-menu-symbolic");
         sidebar_btn.set_tooltip_text(Some("Toggle Sidebar (History & Settings)"));
 
-        header_bar.pack_start(&back_btn);
-        header_bar.pack_start(&forward_btn);
-        header_bar.pack_start(&reload_btn);
-        header_bar.pack_start(&new_tab_btn);
-
         // Centered, non-full-width search/URL bar
         let url_entry = Entry::new();
         url_entry.set_width_chars(44);
         url_entry.set_max_width_chars(56);
         url_entry.set_hexpand(false);
         url_entry.set_placeholder_text(Some("Search or enter website name"));
-        header_bar.set_title_widget(Some(&url_entry));
 
-        header_bar.pack_end(&sidebar_btn);
-
-        window.set_titlebar(Some(&header_bar));
-
-        // 2. Full-width tab strip directly below the top bar
+        // 2. Full-width tab strip directly below the top bar (Horizontal mode)
         let tab_bar_row = GtkBox::new(Orientation::Horizontal, 4);
         tab_bar_row.add_css_class("tab-strip-row");
 
@@ -149,13 +258,22 @@ impl BrowserWindow {
         tab_strip.set_homogeneous(true);
         tab_strip.set_hexpand(true);
 
-        tab_bar_row.append(&tab_strip);
-
-        // 3. Thin load progress bar
+        // 3. Thin load progress bar overlaid at the bottom of the URL bar
         let progress_bar = ProgressBar::new();
+        progress_bar.set_valign(Align::End);
+        progress_bar.set_halign(Align::Fill);
+        progress_bar.set_hexpand(true);
+        progress_bar.set_can_target(false);
         progress_bar.set_visible(false);
+        progress_bar.add_css_class("url-progress-bar");
 
-        // 4. Main content area: resizable Paned [ Integrated Side Panel | WebView Stack ]
+        let url_overlay = Overlay::new();
+        url_overlay.set_overflow(Overflow::Hidden);
+        url_overlay.add_css_class("url-overlay");
+        url_overlay.set_child(Some(&url_entry));
+        url_overlay.add_overlay(&progress_bar);
+
+        // 4. Main content area: [ TabSidebar | (ProgressBar + WebView Stack) | SidePanel ]
         let stack = Stack::new();
         stack.set_hexpand(true);
         stack.set_vexpand(true);
@@ -166,44 +284,172 @@ impl BrowserWindow {
         stack.set_margin_start(8);
         stack.set_margin_end(8);
 
+        let initial_layout = initial_settings.tab_layout;
         let app_settings = Rc::new(RefCell::new(initial_settings));
 
-        // Temporary placeholder callback; replaced once BrowserWindow is constructed
+        // Temporary placeholder callbacks; replaced once BrowserWindow is constructed
         let open_url_cb: OpenUrlCallback = Rc::new(RefCell::new(None));
-        let side_panel = SidePanel::new(db.clone(), app_settings.clone(), webkit_settings.clone(), {
-            let open_url_cb = open_url_cb.clone();
-            Rc::new(move |url| {
-                if let Some(cb) = open_url_cb.borrow().as_ref() {
-                    cb(url);
-                }
-            })
-        });
+        let layout_changed_cb: LayoutChangedCallback = Rc::new(RefCell::new(None));
+        let toggle_compact_cb: ToggleCompactCallback = Rc::new(RefCell::new(None));
+        let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
+
+        let side_panel = SidePanel::new(
+            db.clone(),
+            app_settings.clone(),
+            webkit_settings.clone(),
+            {
+                let open_url_cb = open_url_cb.clone();
+                Rc::new(move |url| {
+                    if let Some(cb) = open_url_cb.borrow().as_ref() {
+                        cb(url);
+                    }
+                })
+            },
+            {
+                let layout_changed_cb = layout_changed_cb.clone();
+                Rc::new(move |mode| {
+                    if let Some(cb) = layout_changed_cb.borrow().as_ref() {
+                        cb(mode);
+                    }
+                })
+            },
+        );
+
+        let tab_sidebar = TabSidebar::new(
+            {
+                let toggle_compact_cb = toggle_compact_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = toggle_compact_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let new_tab_cb = new_tab_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = new_tab_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+        );
 
         let content_row = GtkBox::new(Orientation::Horizontal, 0);
         content_row.set_hexpand(true);
         content_row.set_vexpand(true);
+        content_row.append(&tab_sidebar.root);
         content_row.append(&stack);
         content_row.append(&side_panel.revealer);
 
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.append(&tab_bar_row);
-        root.append(&progress_bar);
         root.append(&content_row);
 
-        window.set_child(Some(&root));
+        // Floating top-right window controls revealed when hovering the top 8px of the chrome
+        let window_controls = WindowControls::new(PackType::End);
+        window_controls.set_decoration_layout(Some(":minimize,maximize,close"));
+
+        let controls_bar = GtkBox::new(Orientation::Horizontal, 0);
+        controls_bar.add_css_class("floating-window-controls");
+        controls_bar.append(&window_controls);
+
+        let controls_handle = WindowHandle::new();
+        controls_handle.set_child(Some(&controls_bar));
+
+        let window_controls_revealer = Revealer::new();
+        window_controls_revealer.set_transition_type(RevealerTransitionType::SlideDown);
+        window_controls_revealer.set_transition_duration(220);
+        window_controls_revealer.set_halign(Align::End);
+        window_controls_revealer.set_valign(Align::Start);
+        window_controls_revealer.set_reveal_child(false);
+        window_controls_revealer.set_visible(false);
+        window_controls_revealer.set_child(Some(&controls_handle));
+
+        window_controls_revealer.connect_child_revealed_notify(|r| {
+            if !r.reveals_child() && !r.is_child_revealed() {
+                r.set_visible(false);
+            }
+        });
+
+        let overlay = Overlay::new();
+        overlay.set_child(Some(&root));
+        overlay.add_overlay(&window_controls_revealer);
+
+        let hovering_controls = Rc::new(Cell::new(false));
+        let controls_motion = EventControllerMotion::new();
+        {
+            let hovering_controls = hovering_controls.clone();
+            controls_motion.connect_enter(move |_, _, _| {
+                hovering_controls.set(true);
+            });
+        }
+        {
+            let hovering_controls = hovering_controls.clone();
+            let revealer_weak = window_controls_revealer.downgrade();
+            controls_motion.connect_leave(move |_| {
+                hovering_controls.set(false);
+                if let Some(r) = revealer_weak.upgrade() {
+                    r.set_reveal_child(false);
+                }
+            });
+        }
+        window_controls_revealer.add_controller(controls_motion);
+
+        let overlay_motion = EventControllerMotion::new();
+        overlay_motion.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let hovering_controls = hovering_controls.clone();
+            let revealer_weak = window_controls_revealer.downgrade();
+            let app_settings = app_settings.clone();
+            overlay_motion.connect_motion(move |_, _, y| {
+                if app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
+                    return;
+                }
+                if let Some(r) = revealer_weak.upgrade() {
+                    if y <= 8.0 {
+                        r.set_visible(true);
+                        r.set_reveal_child(true);
+                    } else if !hovering_controls.get() && y > 12.0 && r.reveals_child() {
+                        r.set_reveal_child(false);
+                    }
+                }
+            });
+        }
+        {
+            let hovering_controls = hovering_controls.clone();
+            let revealer_weak = window_controls_revealer.downgrade();
+            overlay_motion.connect_leave(move |_| {
+                if !hovering_controls.get()
+                    && let Some(r) = revealer_weak.upgrade()
+                {
+                    r.set_reveal_child(false);
+                }
+            });
+        }
+        overlay.add_controller(overlay_motion);
+
+        window.set_child(Some(&overlay));
 
         let browser = Self {
             window,
             db,
             app_settings,
             webkit_settings,
+            header_bar,
+            empty_titlebar,
+            tab_bar_row,
             tab_strip,
+            tab_sidebar,
+            window_controls_revealer,
             stack,
             side_panel,
             back_btn,
             forward_btn,
             reload_btn,
+            new_tab_btn,
+            sidebar_btn,
             url_entry,
+            url_overlay,
             progress_bar,
             tabs: Rc::new(RefCell::new(Vec::new())),
             active_tab_id: Rc::new(Cell::new(None)),
@@ -214,8 +460,24 @@ impl BrowserWindow {
             let b = browser.clone();
             *open_url_cb.borrow_mut() = Some(Rc::new(move |url| b.open_tab(url)));
         }
+        {
+            let b = browser.clone();
+            *layout_changed_cb.borrow_mut() = Some(Rc::new(move |mode| b.apply_tab_layout(mode)));
+        }
+        {
+            let b = browser.clone();
+            *toggle_compact_cb.borrow_mut() = Some(Rc::new(move || b.toggle_compact_sidebar()));
+        }
+        {
+            let b = browser.clone();
+            *new_tab_cb.borrow_mut() = Some(Rc::new(move || {
+                let home = b.app_settings.borrow().homepage.clone();
+                b.open_tab(&home);
+            }));
+        }
 
-        browser.wire_controls(new_tab_btn, sidebar_btn);
+        browser.apply_tab_layout(initial_layout);
+        browser.wire_controls();
         browser.register_actions();
         browser
     }
@@ -242,10 +504,104 @@ impl BrowserWindow {
         }
     }
 
-    fn wire_controls(&self, new_tab_btn: Button, sidebar_btn: Button) {
+    fn detach_from_parent(widget: &impl IsA<gtk4::Widget>) {
+        let w = widget.as_ref();
+        if let Some(parent) = w.parent() {
+            if let Ok(box_parent) = parent.clone().downcast::<GtkBox>() {
+                box_parent.remove(w);
+            } else if let Ok(hb_parent) = parent.downcast::<HeaderBar>() {
+                hb_parent.remove(w);
+            }
+        }
+    }
+
+    pub fn apply_tab_layout(&self, mode: TabLayoutMode) {
+        let is_vertical = mode == TabLayoutMode::Vertical;
+        if is_vertical {
+            self.tab_bar_row.set_visible(false);
+            self.header_bar.set_title_widget(None::<&gtk4::Widget>);
+            self.window.set_titlebar(Some(&self.empty_titlebar));
+            self.url_entry.set_width_chars(12);
+            self.url_entry.set_max_width_chars(0);
+            self.url_entry.set_hexpand(true);
+            self.url_overlay.set_hexpand(true);
+            self.tab_sidebar.attach_controls(
+                &self.back_btn,
+                &self.forward_btn,
+                &self.reload_btn,
+                &self.url_overlay,
+                &self.tab_strip,
+                &self.sidebar_btn,
+            );
+            self.stack.set_margin_top(8);
+            self.stack.set_margin_start(if self.tab_sidebar.is_compact() {
+                0
+            } else {
+                3
+            });
+            self.tab_sidebar.root.set_visible(true);
+            let compact = self.tab_sidebar.is_compact();
+            for tab in self.tabs.borrow().iter() {
+                tab.set_layout_mode(true, compact);
+            }
+        } else {
+            self.window_controls_revealer.set_reveal_child(false);
+            self.window_controls_revealer.set_visible(false);
+            self.tab_sidebar.root.set_visible(false);
+            self.stack.set_margin_top(6);
+            self.stack.set_margin_start(8);
+
+            Self::detach_from_parent(&self.back_btn);
+            Self::detach_from_parent(&self.forward_btn);
+            Self::detach_from_parent(&self.reload_btn);
+            Self::detach_from_parent(&self.new_tab_btn);
+            Self::detach_from_parent(&self.url_overlay);
+            Self::detach_from_parent(&self.sidebar_btn);
+            Self::detach_from_parent(&self.tab_strip);
+
+            self.header_bar.pack_start(&self.back_btn);
+            self.header_bar.pack_start(&self.forward_btn);
+            self.header_bar.pack_start(&self.reload_btn);
+            self.header_bar.pack_start(&self.new_tab_btn);
+
+            self.url_entry.set_width_chars(44);
+            self.url_entry.set_max_width_chars(56);
+            self.url_entry.set_hexpand(false);
+            self.url_overlay.set_hexpand(false);
+            self.header_bar.set_title_widget(Some(&self.url_overlay));
+
+            self.header_bar.pack_end(&self.sidebar_btn);
+
+            self.tab_strip.set_orientation(Orientation::Horizontal);
+            self.tab_strip.set_homogeneous(true);
+            self.tab_strip.set_spacing(4);
+            self.tab_bar_row.append(&self.tab_strip);
+
+            self.window.set_titlebar(Some(&self.header_bar));
+            self.tab_bar_row.set_visible(true);
+
+            for tab in self.tabs.borrow().iter() {
+                tab.set_layout_mode(false, false);
+            }
+        }
+    }
+
+    fn toggle_compact_sidebar(&self) {
+        if self.app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
+            return;
+        }
+        let next_compact = !self.tab_sidebar.is_compact();
+        self.tab_sidebar.set_compact(next_compact);
+        self.stack.set_margin_start(if next_compact { 0 } else { 3 });
+        for tab in self.tabs.borrow().iter() {
+            tab.set_layout_mode(true, next_compact);
+        }
+    }
+
+    fn wire_controls(&self) {
         {
             let b = self.clone();
-            new_tab_btn.connect_clicked(move |_| {
+            self.new_tab_btn.connect_clicked(move |_| {
                 let home = b.app_settings.borrow().homepage.clone();
                 b.open_tab(&home);
             });
@@ -300,7 +656,7 @@ impl BrowserWindow {
 
         {
             let sp = self.side_panel.clone();
-            sidebar_btn.connect_clicked(move |_| sp.toggle());
+            self.sidebar_btn.connect_clicked(move |_| sp.toggle());
         }
     }
 
@@ -337,9 +693,30 @@ impl BrowserWindow {
             add_action(
                 "focus-url",
                 Rc::new(move || {
-                    b.url_entry.grab_focus();
-                    b.url_entry.select_region(0, -1);
+                    if b.app_settings.borrow().tab_layout == TabLayoutMode::Vertical
+                        && b.tab_sidebar.is_compact()
+                    {
+                        b.toggle_compact_sidebar();
+                        let entry = b.url_entry.clone();
+                        gtk4::glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(230),
+                            move || {
+                                entry.grab_focus();
+                                entry.select_region(0, -1);
+                            },
+                        );
+                    } else {
+                        b.url_entry.grab_focus();
+                        b.url_entry.select_region(0, -1);
+                    }
                 }),
+            );
+        }
+        {
+            let b = self.clone();
+            add_action(
+                "toggle-tab-sidebar",
+                Rc::new(move || b.toggle_compact_sidebar()),
             );
         }
         {
@@ -419,6 +796,9 @@ impl BrowserWindow {
             uri,
             callbacks,
         );
+
+        let is_vertical = self.app_settings.borrow().tab_layout == TabLayoutMode::Vertical;
+        tab.set_layout_mode(is_vertical, is_vertical && self.tab_sidebar.is_compact());
 
         self.tab_strip.append(&tab.tab_widget);
         self.stack.add_named(&tab.web_view, Some(&tab.stack_name));

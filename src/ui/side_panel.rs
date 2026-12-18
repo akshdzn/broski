@@ -10,7 +10,7 @@ use gtk4::{
 use webkit6::Settings as WebKitSettings;
 
 use crate::db::Database;
-use crate::db::models::{AppSettings, ThemeMode};
+use crate::db::models::{AppSettings, TabLayoutMode, ThemeMode};
 
 pub fn apply_theme(theme: ThemeMode) {
     let Some(gtk_settings) = gtk4::Settings::default() else {
@@ -40,9 +40,10 @@ impl SidePanel {
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
         on_open_url: Rc<dyn Fn(&str)>,
+        on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
     ) -> Self {
-        let container = GtkBox::new(Orientation::Vertical, 0);
-        container.set_size_request(220, -1);
+        let container = GtkBox::new(Orientation::Vertical, 8);
+        container.set_size_request(240, -1);
         container.set_hexpand(false);
         container.add_css_class("side-panel");
 
@@ -94,10 +95,6 @@ impl SidePanel {
 
         // Top bar: [ History | Settings ] switcher + Close button
         let header = GtkBox::new(Orientation::Horizontal, 6);
-        header.set_margin_top(6);
-        header.set_margin_bottom(6);
-        header.set_margin_start(8);
-        header.set_margin_end(8);
 
         let switcher = StackSwitcher::new();
         switcher.set_stack(Some(&stack));
@@ -127,8 +124,12 @@ impl SidePanel {
         stack.add_titled(&history_page, Some("history"), "History");
 
         // --- Settings Page ---
-        let settings_page =
-            Self::build_settings_page(db, current_settings, webkit_settings);
+        let settings_page = Self::build_settings_page(
+            db,
+            current_settings,
+            webkit_settings,
+            on_layout_changed,
+        );
         stack.add_titled(&settings_page, Some("settings"), "Settings");
 
         {
@@ -178,10 +179,6 @@ impl SidePanel {
         on_open_url: Rc<dyn Fn(&str)>,
     ) -> (GtkBox, Rc<dyn Fn()>) {
         let root = GtkBox::new(Orientation::Vertical, 8);
-        root.set_margin_top(8);
-        root.set_margin_bottom(8);
-        root.set_margin_start(8);
-        root.set_margin_end(8);
 
         let top_bar = GtkBox::new(Orientation::Horizontal, 6);
         let search_entry = SearchEntry::new();
@@ -316,6 +313,7 @@ impl SidePanel {
         db: Database,
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
+        on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
     ) -> GtkBox {
         const HOMEPAGE_OPTIONS: &[(&str, &str)] = &[
             ("DuckDuckGo", "https://duckduckgo.com"),
@@ -340,11 +338,12 @@ impl SidePanel {
             ("Dark", ThemeMode::Dark),
         ];
 
-        let root = GtkBox::new(Orientation::Vertical, 12);
-        root.set_margin_top(12);
-        root.set_margin_bottom(12);
-        root.set_margin_start(12);
-        root.set_margin_end(12);
+        const LAYOUT_OPTIONS: &[(&str, TabLayoutMode)] = &[
+            ("Vertical", TabLayoutMode::Vertical),
+            ("Horizontal", TabLayoutMode::Horizontal),
+        ];
+
+        let root = GtkBox::new(Orientation::Vertical, 8);
 
         let snapshot = current_settings.borrow().clone();
 
@@ -378,6 +377,16 @@ impl SidePanel {
             .unwrap_or(0);
         theme_dropdown.set_selected(theme_idx as u32);
 
+        let layout_label = Label::new(Some("Tab Layout"));
+        layout_label.set_halign(Align::Start);
+        let layout_names: Vec<&str> = LAYOUT_OPTIONS.iter().map(|(name, _)| *name).collect();
+        let layout_dropdown = DropDown::from_strings(&layout_names);
+        let layout_idx = LAYOUT_OPTIONS
+            .iter()
+            .position(|(_, mode)| *mode == snapshot.tab_layout)
+            .unwrap_or(0);
+        layout_dropdown.set_selected(layout_idx as u32);
+
         let grid = Grid::builder()
             .row_spacing(10)
             .column_spacing(12)
@@ -408,22 +417,31 @@ impl SidePanel {
         root.append(&search_dropdown);
         root.append(&theme_label);
         root.append(&theme_dropdown);
+        root.append(&layout_label);
+        root.append(&layout_dropdown);
         root.append(&grid);
 
         let apply_and_save: Rc<dyn Fn()> = {
             let home_dropdown = home_dropdown.clone();
             let search_dropdown = search_dropdown.clone();
             let theme_dropdown = theme_dropdown.clone();
+            let layout_dropdown = layout_dropdown.clone();
             let js_switch = js_switch.clone();
             let dev_switch = dev_switch.clone();
             Rc::new(move || {
                 let h_idx = home_dropdown.selected() as usize;
                 let s_idx = search_dropdown.selected() as usize;
                 let t_idx = theme_dropdown.selected() as usize;
+                let l_idx = layout_dropdown.selected() as usize;
                 let theme = THEME_OPTIONS
                     .get(t_idx)
                     .unwrap_or(&THEME_OPTIONS[0])
                     .1;
+                let tab_layout = LAYOUT_OPTIONS
+                    .get(l_idx)
+                    .unwrap_or(&LAYOUT_OPTIONS[0])
+                    .1;
+                let prev_layout = current_settings.borrow().tab_layout;
                 let updated = AppSettings {
                     homepage: HOMEPAGE_OPTIONS
                         .get(h_idx)
@@ -436,6 +454,7 @@ impl SidePanel {
                         .1
                         .to_string(),
                     theme,
+                    tab_layout,
                     enable_javascript: js_switch.is_active(),
                     enable_developer_extras: dev_switch.is_active(),
                 };
@@ -448,6 +467,10 @@ impl SidePanel {
                 webkit_settings.set_enable_javascript(updated.enable_javascript);
                 webkit_settings.set_enable_developer_extras(updated.enable_developer_extras);
                 *current_settings.borrow_mut() = updated;
+
+                if tab_layout != prev_layout {
+                    on_layout_changed(tab_layout);
+                }
             })
         };
 
@@ -462,6 +485,10 @@ impl SidePanel {
         {
             let apply = apply_and_save.clone();
             theme_dropdown.connect_selected_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save.clone();
+            layout_dropdown.connect_selected_notify(move |_| apply());
         }
         {
             let apply = apply_and_save.clone();

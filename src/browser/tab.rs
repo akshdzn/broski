@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, EventControllerMotion, Label, Orientation, Separator, pango,
+    Align, Box as GtkBox, Button, EventControllerMotion, Image, Label, Orientation, pango,
 };
 use webkit6::prelude::*;
 use webkit6::{LoadEvent, Settings as WebKitSettings, WebView};
@@ -24,7 +24,9 @@ pub struct BrowserTab {
     pub stack_name: String,
     pub web_view: WebView,
     pub tab_widget: GtkBox,
+    icon_image: Image,
     title_label: Label,
+    close_btn: Button,
 }
 
 impl BrowserTab {
@@ -42,18 +44,28 @@ impl BrowserTab {
             .vexpand(true)
             .build();
 
-        // Tab header widget: [ Select Button (Label) | Close Button ]
+        // Tab header widget: [ Select Button (Icon + Label) | Close Button | Separator ]
         let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
         tab_widget.add_css_class("browser-tab");
         tab_widget.set_hexpand(true);
+
+        let icon_image = Image::from_icon_name("web-browser-symbolic");
+        icon_image.set_pixel_size(16);
+        icon_image.set_valign(Align::Center);
+        icon_image.add_css_class("tab-favicon");
 
         let title_label = Label::new(Some("New Tab"));
         title_label.set_ellipsize(pango::EllipsizeMode::End);
         title_label.set_xalign(0.5);
         title_label.set_hexpand(true);
 
+        let select_content = GtkBox::new(Orientation::Horizontal, 8);
+        select_content.set_valign(Align::Center);
+        select_content.append(&icon_image);
+        select_content.append(&title_label);
+
         let select_btn = Button::new();
-        select_btn.set_child(Some(&title_label));
+        select_btn.set_child(Some(&select_content));
         select_btn.set_has_frame(false);
         select_btn.set_can_focus(false);
         select_btn.set_hexpand(true);
@@ -66,14 +78,8 @@ impl BrowserTab {
         close_btn.set_opacity(0.0);
         close_btn.set_can_target(false);
 
-        let sep = Separator::new(Orientation::Vertical);
-        sep.set_margin_top(6);
-        sep.set_margin_bottom(6);
-        sep.add_css_class("tab-sep");
-
         tab_widget.append(&select_btn);
         tab_widget.append(&close_btn);
-        tab_widget.append(&sep);
 
         let motion = EventControllerMotion::new();
         {
@@ -105,9 +111,10 @@ impl BrowserTab {
         let last_visit_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
         let last_recorded_uri: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
 
-        // Title updates: refresh tab label & update the recorded history row's title.
+        // Title updates: refresh tab label, tooltip & update the recorded history row's title.
         {
             let title_label = title_label.clone();
+            let tab_widget = tab_widget.clone();
             let db = db.clone();
             let last_visit_id = last_visit_id.clone();
             let on_state_changed = callbacks.on_state_changed.clone();
@@ -122,12 +129,25 @@ impl BrowserTab {
                             .unwrap_or_else(|| "New Tab".to_string())
                     });
                 title_label.set_text(&title);
+                tab_widget.set_tooltip_text(Some(&title));
                 if let Some(visit_id) = last_visit_id.get()
                     && let Err(err) = db.update_visit_title(visit_id, &title)
                 {
                     eprintln!("Failed to update history title: {err}");
                 }
                 on_state_changed(id);
+            });
+        }
+
+        // Favicon updates: refresh tab icon or fall back to generic browser icon.
+        {
+            let icon_image = icon_image.clone();
+            web_view.connect_favicon_notify(move |wv| {
+                if let Some(texture) = wv.favicon() {
+                    icon_image.set_paintable(Some(&texture));
+                } else {
+                    icon_image.set_icon_name(Some("web-browser-symbolic"));
+                }
             });
         }
 
@@ -194,7 +214,9 @@ impl BrowserTab {
             stack_name,
             web_view,
             tab_widget,
+            icon_image,
             title_label,
+            close_btn,
         }
     }
 
@@ -203,6 +225,35 @@ impl BrowserTab {
             self.tab_widget.add_css_class("active-tab");
         } else {
             self.tab_widget.remove_css_class("active-tab");
+        }
+    }
+
+    /// Updates tab presentation for horizontal, vertical expanded, or vertical compact mode.
+    pub fn set_layout_mode(&self, vertical: bool, compact: bool) {
+        if vertical {
+            self.tab_widget.add_css_class("vertical-tab");
+            self.icon_image.set_visible(true);
+            if compact {
+                self.tab_widget.add_css_class("compact-tab");
+                self.title_label.set_visible(false);
+                self.close_btn.set_visible(false);
+                self.icon_image.set_halign(Align::Center);
+                self.icon_image.set_hexpand(true);
+            } else {
+                self.tab_widget.remove_css_class("compact-tab");
+                self.title_label.set_visible(true);
+                self.title_label.set_xalign(0.0);
+                self.close_btn.set_visible(true);
+                self.icon_image.set_halign(Align::Start);
+                self.icon_image.set_hexpand(false);
+            }
+        } else {
+            self.tab_widget.remove_css_class("vertical-tab");
+            self.tab_widget.remove_css_class("compact-tab");
+            self.icon_image.set_visible(false);
+            self.title_label.set_visible(true);
+            self.title_label.set_xalign(0.5);
+            self.close_btn.set_visible(true);
         }
     }
 
