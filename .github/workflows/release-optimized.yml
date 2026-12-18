@@ -1,0 +1,83 @@
+name: Optimized Release Binary
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # Cargo release profile optimizations (kept safe for functionality)
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
+  CARGO_PROFILE_RELEASE_LTO: "fat"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "1"
+  CARGO_PROFILE_RELEASE_PANIC: "abort"
+  CARGO_PROFILE_RELEASE_STRIP: "symbols"
+  # x86-64-v3 enables AVX2/FMA/BMI2 while remaining portable across modern x86_64 CPUs;
+  # safe ICF avoids merging distinct function pointers.
+  RUSTFLAGS: "-C target-cpu=x86-64-v3 -C link-arg=-fuse-ld=lld -C link-arg=-Wl,--icf=safe"
+
+jobs:
+  build-optimized-release:
+    name: Build & Verify Optimized Release (Linux x86_64)
+    runs-on: ubuntu-latest
+    container:
+      image: fedora:latest
+
+    steps:
+      - name: Install system dependencies
+        run: |
+          dnf install -y --setopt=install_weak_deps=False \
+            gcc gcc-c++ make lld git curl tar gzip pkgconf-pkg-config \
+            gtk4-devel webkitgtk6.0-devel
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: optimized-release
+
+      - name: Run full test suite under optimized profile
+        run: cargo test --release --locked
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked
+
+      - name: Verify binary integrity and linkage
+        run: |
+          test -x target/release/broski
+          echo "Binary size:"
+          ls -lh target/release/broski
+          echo "Shared library dependencies:"
+          ldd target/release/broski
+          if ldd target/release/broski | grep -q "not found"; then
+            echo "Error: missing shared library dependency"
+            exit 1
+          fi
+
+      - name: Package optimized release binary
+        run: |
+          mkdir -p dist
+          tar -czf dist/broski-linux-x86_64-optimized.tar.gz -C target/release broski
+          ls -lh dist/broski-linux-x86_64-optimized.tar.gz
+
+      - name: Upload optimized release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: broski-linux-x86_64-optimized
+          path: dist/broski-linux-x86_64-optimized.tar.gz
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/broski-linux-x86_64-optimized.tar.gz
