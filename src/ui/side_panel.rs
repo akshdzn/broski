@@ -11,6 +11,7 @@ use gtk4::{
 };
 use webkit6::Settings as WebKitSettings;
 
+use crate::browser::favicon;
 use crate::db::Database;
 use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
 
@@ -338,25 +339,31 @@ impl SidePanel {
                         let url_lbl = meta_box.first_child().and_downcast::<Label>().unwrap();
                         let time_lbl = url_lbl.next_sibling().and_downcast::<Label>().unwrap();
 
-                        favicon_img.set_icon_name(Some("web-browser-symbolic"));
-                        if let Some(favicon_db) = webkit6::NetworkSession::default()
-                            .and_then(|s| s.website_data_manager())
-                            .and_then(|dm| dm.favicon_database())
-                        {
-                            let cancellable = gio::Cancellable::new();
-                            cancellables
-                                .borrow_mut()
-                                .insert(row_key, cancellable.clone());
-                            let cancellable_check = cancellable.clone();
-                            let favicon_img_ref = favicon_img.clone();
-                            favicon_db.favicon(&entry.url, Some(&cancellable), move |res| {
-                                if cancellable_check.is_cancelled() {
-                                    return;
-                                }
-                                if let Ok(texture) = res {
-                                    favicon_img_ref.set_paintable(Some(&texture));
-                                }
-                            });
+                        if let Some(cached) = favicon::cached_favicon(&entry.url) {
+                            favicon_img.set_paintable(Some(&cached));
+                        } else {
+                            favicon_img.set_icon_name(Some("web-browser-symbolic"));
+                            if let Some(favicon_db) = webkit6::NetworkSession::default()
+                                .and_then(|s| s.website_data_manager())
+                                .and_then(|dm| dm.favicon_database())
+                            {
+                                let cancellable = gio::Cancellable::new();
+                                cancellables
+                                    .borrow_mut()
+                                    .insert(row_key, cancellable.clone());
+                                let cancellable_check = cancellable.clone();
+                                let favicon_img_ref = favicon_img.clone();
+                                let entry_url = entry.url.clone();
+                                favicon_db.favicon(&entry.url, Some(&cancellable), move |res| {
+                                    if cancellable_check.is_cancelled() {
+                                        return;
+                                    }
+                                    if let Ok(texture) = res {
+                                        favicon::cache_favicon(&entry_url, &texture);
+                                        favicon_img_ref.set_paintable(Some(&texture));
+                                    }
+                                });
+                            }
                         }
 
                         let display_title = if entry.title.is_empty() {
@@ -457,6 +464,7 @@ impl SidePanel {
                 if let Err(err) = db.clear_history() {
                     eprintln!("Failed to clear history: {err}");
                 }
+                favicon::clear_favicon_cache();
                 if let Some(favicon_db) = webkit6::NetworkSession::default()
                     .and_then(|s| s.website_data_manager())
                     .and_then(|dm| dm.favicon_database())

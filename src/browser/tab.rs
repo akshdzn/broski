@@ -8,6 +8,7 @@ use gtk4::{
 use webkit6::prelude::*;
 use webkit6::{LoadEvent, Settings as WebKitSettings, WebView};
 
+use crate::browser::favicon;
 use crate::db::Database;
 
 /// Callbacks from a `BrowserTab` to the owning `BrowserWindow`.
@@ -111,6 +112,7 @@ impl BrowserTab {
 
         let last_visit_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
         let last_recorded_uri: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+        let last_favicon_origin: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
 
         // Title updates: refresh tab label, tooltip & update the recorded history row's title.
         {
@@ -141,14 +143,27 @@ impl BrowserTab {
             });
         }
 
-        // Favicon updates: refresh tab icon or fall back to generic browser icon.
+        // Favicon updates: refresh tab icon, cache by origin, and preserve across same-origin SPA navigations.
         {
             let icon_image = icon_image.clone();
+            let last_favicon_origin = last_favicon_origin.clone();
             web_view.connect_favicon_notify(move |wv| {
+                let current_uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+                let current_origin = favicon::origin_of(&current_uri).unwrap_or_default();
+
                 if let Some(texture) = wv.favicon() {
+                    favicon::cache_favicon(&current_uri, &texture);
+                    *last_favicon_origin.borrow_mut() = current_origin;
                     icon_image.set_paintable(Some(&texture));
-                } else {
-                    icon_image.set_icon_name(Some("web-browser-symbolic"));
+                } else if current_origin.is_empty()
+                    || current_origin != *last_favicon_origin.borrow()
+                {
+                    *last_favicon_origin.borrow_mut() = String::new();
+                    if let Some(cached) = favicon::cached_favicon(&current_uri) {
+                        icon_image.set_paintable(Some(&cached));
+                    } else {
+                        icon_image.set_icon_name(Some("web-browser-symbolic"));
+                    }
                 }
             });
         }
@@ -174,6 +189,7 @@ impl BrowserTab {
             let db = db.clone();
             let last_visit_id = last_visit_id.clone();
             let last_recorded_uri = last_recorded_uri.clone();
+            let icon_image = icon_image.clone();
             let on_state_changed = callbacks.on_state_changed.clone();
             web_view.connect_load_changed(move |wv, event| {
                 if event == LoadEvent::Committed
@@ -190,12 +206,14 @@ impl BrowserTab {
                             }
                         }
                     }
-                } else if event == LoadEvent::Finished
-                    && let Some(visit_id) = last_visit_id.get()
-                    && let Some(title) = wv.title().map(|t| t.to_string()).filter(|t| !t.is_empty())
-                    && let Err(err) = db.update_visit_title(visit_id, &title)
-                {
-                    eprintln!("Failed to update history title: {err}");
+                } else if event == LoadEvent::Finished {
+                    if let Some(visit_id) = last_visit_id.get()
+                        && let Some(title) = wv.title().map(|t| t.to_string()).filter(|t| !t.is_empty())
+                        && let Err(err) = db.update_visit_title(visit_id, &title)
+                    {
+                        eprintln!("Failed to update history title: {err}");
+                    }
+                    favicon::resolve_tab_favicon(wv, &icon_image);
                 }
                 on_state_changed(id);
             });
