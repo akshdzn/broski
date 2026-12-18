@@ -6,17 +6,20 @@ use gtk4::{
     Align, Box as GtkBox, Button, EventControllerMotion, Image, Label, Orientation, pango,
 };
 use webkit6::prelude::*;
-use webkit6::{LoadEvent, Settings as WebKitSettings, WebView};
+use webkit6::{LoadEvent, NavigationAction, Settings as WebKitSettings, WebView};
 
 use crate::browser::favicon;
 use crate::db::Database;
+
+pub type CreateWebViewCallback =
+    Rc<dyn Fn(&WebView, &NavigationAction) -> Option<gtk4::Widget>>;
 
 /// Callbacks from a `BrowserTab` to the owning `BrowserWindow`.
 pub struct TabCallbacks {
     pub on_activate: Rc<dyn Fn(u64)>,
     pub on_close: Rc<dyn Fn(u64)>,
     pub on_state_changed: Rc<dyn Fn(u64)>,
-    pub on_open_new_tab: Rc<dyn Fn(&str)>,
+    pub on_create_web_view: CreateWebViewCallback,
 }
 
 /// Represents one browser tab: its `WebView`, tab-strip widget, and visit tracking.
@@ -39,12 +42,33 @@ impl BrowserTab {
         initial_uri: &str,
         callbacks: TabCallbacks,
     ) -> Self {
-        let stack_name = format!("tab-{id}");
         let web_view = WebView::builder()
             .settings(webkit_settings)
             .hexpand(true)
             .vexpand(true)
             .build();
+        web_view.load_uri(initial_uri);
+        Self::with_web_view(id, web_view, db, callbacks)
+    }
+
+    pub fn from_web_view(
+        id: u64,
+        web_view: WebView,
+        db: Database,
+        callbacks: TabCallbacks,
+    ) -> Self {
+        web_view.set_hexpand(true);
+        web_view.set_vexpand(true);
+        Self::with_web_view(id, web_view, db, callbacks)
+    }
+
+    fn with_web_view(
+        id: u64,
+        web_view: WebView,
+        db: Database,
+        callbacks: TabCallbacks,
+    ) -> Self {
+        let stack_name = format!("tab-{id}");
 
         // Tab header widget: [ Select Button (Icon + Label) | Close Button | Separator ]
         let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
@@ -219,20 +243,39 @@ impl BrowserTab {
             });
         }
 
-        // Handle target="_blank" / window.open() by opening a new tab.
+        // Handle target="_blank" / window.open() via related WebView creation.
         {
-            let on_open_new_tab = callbacks.on_open_new_tab.clone();
-            web_view.connect_create(move |_, nav_action| {
-                if let Some(req) = nav_action.request()
-                    && let Some(uri) = req.uri()
-                {
-                    on_open_new_tab(uri.as_str());
-                }
-                None
+            let on_create_web_view = callbacks.on_create_web_view.clone();
+            web_view.connect_create(move |wv, nav_action| on_create_web_view(wv, nav_action));
+        }
+
+        // Close the tab if the page requests window.close().
+        {
+            let on_close = callbacks.on_close.clone();
+            web_view.connect_close(move |_| {
+                on_close(id);
             });
         }
 
-        web_view.load_uri(initial_uri);
+        // Sync initial title/favicon when adopting an already-initialized WebView.
+        if let Some(title) = web_view
+            .title()
+            .map(|s| s.to_string())
+            .filter(|s| !s.is_empty())
+        {
+            title_label.set_text(&title);
+            tab_widget.set_tooltip_text(Some(&title));
+        } else if let Some(uri) = web_view
+            .uri()
+            .map(|u| u.to_string())
+            .filter(|u| !u.is_empty())
+        {
+            title_label.set_text(&uri);
+            tab_widget.set_tooltip_text(Some(&uri));
+        }
+        if let Some(texture) = web_view.favicon() {
+            icon_image.set_paintable(Some(&texture));
+        }
 
         Self {
             id,

@@ -23,7 +23,7 @@ headerbar,
 .tab-strip-row,
 .side-panel,
 .tab-sidebar,
-.floating-window-controls {
+.top-window-controls {
     background-color: #111111;
 }
 .history-search {

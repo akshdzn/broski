@@ -4,12 +4,12 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, EventControllerFocus,
-    EventControllerKey, EventControllerMotion, HeaderBar, Orientation, Overflow, Overlay, PackType,
-    ProgressBar, PropagationPhase, Revealer, RevealerTransitionType, Stack, WindowControls,
-    WindowHandle, Align, gdk, gio, glib,
+    EventControllerKey, EventControllerMotion, GestureClick, HeaderBar, Orientation, Overflow,
+    Overlay, PackType, ProgressBar, PropagationPhase, Revealer, RevealerTransitionType, Stack,
+    WindowControls, WindowHandle, Align, gdk, gio, glib,
 };
-use webkit6::Settings as WebKitSettings;
 use webkit6::prelude::*;
+use webkit6::{NavigationAction, Settings as WebKitSettings, WebView};
 
 use crate::browser::autocomplete::{
     MAX_SEARCH_SUGGESTIONS, Suggestion, SuggestionKind, collect_local_suggestions,
@@ -20,6 +20,7 @@ use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, TabLayoutMode};
 use crate::ui::autocomplete::AutocompletePopup;
+use crate::ui::popup::{PopupWindow, is_popup_window};
 use crate::ui::side_panel::{SidePanel, apply_theme};
 use crate::ui::tab_sidebar::TabSidebar;
 
@@ -141,19 +142,19 @@ headerbar {
     background-color: alpha(@window_fg_color, 0.06);
     opacity: 1.0;
 }
-.floating-window-controls {
+.top-window-controls {
     background-color: @window_bg_color;
+    border-top-left-radius: 16px;
     border-top-right-radius: 16px;
-    border-bottom-left-radius: 10px;
+    border-bottom-left-radius: 0;
     border-bottom-right-radius: 0;
-    padding: 6px 8px;
-    margin-top: 0;
-    margin-right: 0;
+    padding: 8px 8px 0 8px;
+    margin: 0;
     box-shadow: none;
 }
-.floating-window-controls windowcontrols button,
-.floating-window-controls windowcontrols button:hover,
-.floating-window-controls windowcontrols button:active {
+.top-window-controls windowcontrols button,
+.top-window-controls windowcontrols button:hover,
+.top-window-controls windowcontrols button:active {
     background: none;
     background-color: transparent;
     box-shadow: none;
@@ -260,6 +261,13 @@ headerbar {
 .history-list-fade {
     background-image: linear-gradient(to top, @window_bg_color 0%, alpha(@window_bg_color, 0.0) 100%);
     transition: opacity 150ms ease;
+}
+.popup-title {
+    font-weight: 600;
+    font-size: 0.92em;
+}
+.popup-url {
+    font-size: 0.78em;
 }
 ";
 
@@ -457,25 +465,29 @@ impl BrowserWindow {
         content_row.append(&stack);
         content_row.append(&side_panel.revealer);
 
-        let root = GtkBox::new(Orientation::Vertical, 0);
-        root.append(&tab_bar_row);
-        root.append(&content_row);
-
-        // Floating top-right window controls revealed when hovering the top 8px of the chrome
+        // Full-width top bar revealed when hovering the top 8px of the chrome;
+        // expands top padding across the entire window, shows controls, and acts as a drag handle.
         let window_controls = WindowControls::new(PackType::End);
         window_controls.set_decoration_layout(Some(":minimize,maximize,close"));
 
+        let controls_spacer = GtkBox::new(Orientation::Horizontal, 0);
+        controls_spacer.set_hexpand(true);
+
         let controls_bar = GtkBox::new(Orientation::Horizontal, 0);
-        controls_bar.add_css_class("floating-window-controls");
+        controls_bar.set_hexpand(true);
+        controls_bar.add_css_class("top-window-controls");
+        controls_bar.append(&controls_spacer);
         controls_bar.append(&window_controls);
 
         let controls_handle = WindowHandle::new();
+        controls_handle.set_hexpand(true);
         controls_handle.set_child(Some(&controls_bar));
 
         let window_controls_revealer = Revealer::new();
         window_controls_revealer.set_transition_type(RevealerTransitionType::SlideDown);
         window_controls_revealer.set_transition_duration(220);
-        window_controls_revealer.set_halign(Align::End);
+        window_controls_revealer.set_halign(Align::Fill);
+        window_controls_revealer.set_hexpand(true);
         window_controls_revealer.set_valign(Align::Start);
         window_controls_revealer.set_reveal_child(false);
         window_controls_revealer.set_visible(false);
@@ -487,64 +499,139 @@ impl BrowserWindow {
             }
         });
 
-        let overlay = Overlay::new();
-        overlay.set_child(Some(&root));
-        overlay.add_overlay(&window_controls_revealer);
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        root.append(&window_controls_revealer);
+        root.append(&tab_bar_row);
+        root.append(&content_row);
 
         let hovering_controls = Rc::new(Cell::new(false));
+        let drag_active = Rc::new(Cell::new(false));
+
+        let handle_click = GestureClick::new();
+        handle_click.set_button(1);
+        handle_click.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let drag_active = drag_active.clone();
+            handle_click.connect_pressed(move |_, _, _, _| {
+                drag_active.set(true);
+            });
+        }
+        {
+            let drag_active = drag_active.clone();
+            handle_click.connect_released(move |_, _, _, _| {
+                drag_active.set(false);
+            });
+        }
+        controls_handle.add_controller(handle_click);
+
         let controls_motion = EventControllerMotion::new();
         {
             let hovering_controls = hovering_controls.clone();
+            let drag_active = drag_active.clone();
             controls_motion.connect_enter(move |_, _, _| {
                 hovering_controls.set(true);
+                drag_active.set(false);
             });
         }
         {
             let hovering_controls = hovering_controls.clone();
+            let drag_active = drag_active.clone();
             let revealer_weak = window_controls_revealer.downgrade();
             controls_motion.connect_leave(move |_| {
                 hovering_controls.set(false);
-                if let Some(r) = revealer_weak.upgrade() {
-                    r.set_reveal_child(false);
-                }
-            });
-        }
-        window_controls_revealer.add_controller(controls_motion);
-
-        let overlay_motion = EventControllerMotion::new();
-        overlay_motion.set_propagation_phase(PropagationPhase::Capture);
-        {
-            let hovering_controls = hovering_controls.clone();
-            let revealer_weak = window_controls_revealer.downgrade();
-            let app_settings = app_settings.clone();
-            overlay_motion.connect_motion(move |_, _, y| {
-                if app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
-                    return;
-                }
-                if let Some(r) = revealer_weak.upgrade() {
-                    if y <= 8.0 {
-                        r.set_visible(true);
-                        r.set_reveal_child(true);
-                    } else if !hovering_controls.get() && y > 12.0 && r.reveals_child() {
-                        r.set_reveal_child(false);
-                    }
-                }
-            });
-        }
-        {
-            let hovering_controls = hovering_controls.clone();
-            let revealer_weak = window_controls_revealer.downgrade();
-            overlay_motion.connect_leave(move |_| {
-                if !hovering_controls.get()
+                if !drag_active.get()
                     && let Some(r) = revealer_weak.upgrade()
                 {
                     r.set_reveal_child(false);
                 }
             });
         }
-        overlay.add_controller(overlay_motion);
+        window_controls_revealer.add_controller(controls_motion);
 
-        window.set_child(Some(&overlay));
+        let root_motion = EventControllerMotion::new();
+        root_motion.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let drag_active = drag_active.clone();
+            root_motion.connect_enter(move |_, _, _| {
+                drag_active.set(false);
+            });
+        }
+        {
+            let hovering_controls = hovering_controls.clone();
+            let drag_active = drag_active.clone();
+            let revealer_weak = window_controls_revealer.downgrade();
+            let root_weak = root.downgrade();
+            let stack_weak = stack.downgrade();
+            let app_settings = app_settings.clone();
+            root_motion.connect_motion(move |_, x, y| {
+                drag_active.set(false);
+                if app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
+                    return;
+                }
+                if let Some(r) = revealer_weak.upgrade() {
+                    let in_webview_top_padding =
+                        if let (Some(root_w), Some(stack_w)) =
+                            (root_weak.upgrade(), stack_weak.upgrade())
+                        {
+                            stack_w.compute_bounds(&root_w).is_some_and(|bounds| {
+                                let left =
+                                    f64::from(bounds.x()) - f64::from(stack_w.margin_start());
+                                let right = f64::from(bounds.x() + bounds.width())
+                                    + f64::from(stack_w.margin_end());
+                                y <= 8.0 && x >= left && x <= right
+                            })
+                        } else {
+                            false
+                        };
+
+                    if in_webview_top_padding {
+                        r.set_visible(true);
+                        r.set_reveal_child(true);
+                    } else if !hovering_controls.get() && r.reveals_child() {
+                        let hide_threshold = if r.is_child_revealed() {
+                            (r.height() as f64).max(12.0)
+                        } else {
+                            44.0
+                        };
+                        if y > hide_threshold {
+                            r.set_reveal_child(false);
+                        }
+                    }
+                }
+            });
+        }
+        {
+            let hovering_controls = hovering_controls.clone();
+            let drag_active = drag_active.clone();
+            let revealer_weak = window_controls_revealer.downgrade();
+            root_motion.connect_leave(move |_| {
+                if !drag_active.get()
+                    && !hovering_controls.get()
+                    && let Some(r) = revealer_weak.upgrade()
+                {
+                    r.set_reveal_child(false);
+                }
+            });
+        }
+        root.add_controller(root_motion);
+
+        {
+            let drag_active = drag_active.clone();
+            let hovering_controls = hovering_controls.clone();
+            let revealer_weak = window_controls_revealer.downgrade();
+            window.connect_is_active_notify(move |w| {
+                if !w.is_active() {
+                    drag_active.set(false);
+                    if !hovering_controls.get()
+                        && let Some(r) = revealer_weak.upgrade()
+                    {
+                        r.set_reveal_child(false);
+                    }
+                }
+            });
+        }
+
+        window.set_child(Some(&root));
 
         let browser = Self {
             window,
@@ -954,11 +1041,8 @@ impl BrowserWindow {
         }
     }
 
-    pub fn open_tab(&self, uri: &str) {
-        let id = self.next_tab_id.get();
-        self.next_tab_id.set(id + 1);
-
-        let callbacks = TabCallbacks {
+    fn make_tab_callbacks(&self) -> TabCallbacks {
+        TabCallbacks {
             on_activate: {
                 let b = self.clone();
                 Rc::new(move |tab_id| b.activate_tab(tab_id))
@@ -975,20 +1059,15 @@ impl BrowserWindow {
                     }
                 })
             },
-            on_open_new_tab: {
+            on_create_web_view: {
                 let b = self.clone();
-                Rc::new(move |new_uri| b.open_tab(new_uri))
+                Rc::new(move |parent_wv, nav_action| b.handle_create_web_view(parent_wv, nav_action))
             },
-        };
+        }
+    }
 
-        let tab = BrowserTab::new(
-            id,
-            &self.webkit_settings,
-            self.db.clone(),
-            uri,
-            callbacks,
-        );
-
+    fn insert_tab(&self, tab: BrowserTab) -> u64 {
+        let id = tab.id;
         let is_vertical = self.app_settings.borrow().tab_layout == TabLayoutMode::Vertical;
         tab.set_layout_mode(is_vertical, is_vertical && self.tab_sidebar.is_compact());
 
@@ -997,6 +1076,94 @@ impl BrowserWindow {
         self.tabs.borrow_mut().push(tab);
 
         self.activate_tab(id);
+        id
+    }
+
+    pub fn open_tab(&self, uri: &str) {
+        let id = self.next_tab_id.get();
+        self.next_tab_id.set(id + 1);
+
+        let tab = BrowserTab::new(
+            id,
+            &self.webkit_settings,
+            self.db.clone(),
+            uri,
+            self.make_tab_callbacks(),
+        );
+        self.insert_tab(tab);
+    }
+
+    fn open_tab_with_web_view(&self, web_view: WebView) -> u64 {
+        let id = self.next_tab_id.get();
+        self.next_tab_id.set(id + 1);
+
+        let tab = BrowserTab::from_web_view(id, web_view, self.db.clone(), self.make_tab_callbacks());
+        self.insert_tab(tab)
+    }
+
+    fn handle_create_web_view(
+        &self,
+        parent_wv: &WebView,
+        _nav_action: &NavigationAction,
+    ) -> Option<gtk4::Widget> {
+        enum ChildViewTarget {
+            Pending,
+            Tab,
+            Popup(glib::WeakRef<gtk4::Window>),
+            Closed,
+        }
+
+        let child_wv = WebView::builder()
+            .related_view(parent_wv)
+            .settings(&self.webkit_settings)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        let target = Rc::new(RefCell::new(ChildViewTarget::Pending));
+
+        {
+            let target = target.clone();
+            child_wv.connect_close(move |_| {
+                let prev = std::mem::replace(&mut *target.borrow_mut(), ChildViewTarget::Closed);
+                if let ChildViewTarget::Popup(win_weak) = prev
+                    && let Some(win) = win_weak.upgrade()
+                {
+                    win.close();
+                }
+            });
+        }
+
+        {
+            let b = self.clone();
+            let win_weak = self.window.downgrade();
+            let target = target.clone();
+            child_wv.connect_ready_to_show(move |wv| {
+                if matches!(*target.borrow(), ChildViewTarget::Closed) {
+                    return;
+                }
+                let Some(parent_window) = win_weak.upgrade() else {
+                    return;
+                };
+
+                if is_popup_window(wv) {
+                    let create_cb = {
+                        let b = b.clone();
+                        Rc::new(move |p: &WebView, nav: &NavigationAction| {
+                            b.handle_create_web_view(p, nav)
+                        })
+                    };
+                    let popup = PopupWindow::new(&parent_window, wv.clone(), create_cb);
+                    *target.borrow_mut() = ChildViewTarget::Popup(popup.window.downgrade());
+                    popup.present();
+                } else {
+                    b.open_tab_with_web_view(wv.clone());
+                    *target.borrow_mut() = ChildViewTarget::Tab;
+                }
+            });
+        }
+
+        Some(child_wv.upcast())
     }
 
     fn activate_tab(&self, id: u64) {
