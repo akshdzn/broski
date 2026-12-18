@@ -4,16 +4,60 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, GestureDrag, Grid, Image, InterfaceColorScheme, Label,
-    ListItem, ListView, NoSelection, Orientation, Overflow, PolicyType, Revealer,
-    RevealerTransitionType, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack,
-    StackSwitcher, Switch, gio, glib, pango,
+    Align, Box as GtkBox, Button, CssProvider, DropDown, GestureDrag, Grid, Image,
+    InterfaceColorScheme, Label, ListItem, ListView, NoSelection, Orientation, Overflow, Overlay,
+    PolicyType, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry,
+    SignalListItemFactory, Stack, StackSwitcher, Switch, gdk, gio, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
 use crate::browser::favicon;
 use crate::db::Database;
 use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
+
+const DARK_CSS: &str = "
+window,
+window.background,
+window.csd,
+headerbar,
+.tab-strip-row,
+.side-panel,
+.tab-sidebar,
+.floating-window-controls {
+    background-color: #111111;
+}
+.history-search {
+    background-color: alpha(@window_fg_color, 0.08);
+}
+button.destructive-action.history-clear-btn,
+.history-clear-btn {
+    background-color: #432022;
+    background-image: none;
+}
+.history-list-fade {
+    background-image: linear-gradient(to top, #111111 0%, alpha(#111111, 0.0) 100%);
+}
+";
+
+thread_local! {
+    static DARK_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+}
+
+fn is_system_dark(gtk_settings: &gtk4::Settings) -> bool {
+    if gtk_settings.gtk_interface_color_scheme() == InterfaceColorScheme::Dark
+        || gtk_settings
+            .gtk_theme_name()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("dark"))
+    {
+        return true;
+    }
+    gio::SettingsSchemaSource::default()
+        .and_then(|s| s.lookup("org.gnome.desktop.interface", true))
+        .is_some_and(|_| {
+            gio::Settings::new("org.gnome.desktop.interface").string("color-scheme")
+                == "prefer-dark"
+        })
+}
 
 pub fn apply_theme(theme: ThemeMode) {
     let Some(gtk_settings) = gtk4::Settings::default() else {
@@ -28,6 +72,28 @@ pub fn apply_theme(theme: ThemeMode) {
             gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Dark);
         }
     }
+
+    let use_dark = match theme {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::Device => is_system_dark(&gtk_settings),
+    };
+
+    DARK_CSS_PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let p = CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &p,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            p
+        });
+        provider.load_from_string(if use_dark { DARK_CSS } else { "" });
+    });
 }
 
 #[derive(Clone)]
@@ -188,9 +254,11 @@ impl SidePanel {
         search_entry.set_placeholder_text(Some("Search..."));
         search_entry.set_width_chars(8);
         search_entry.set_hexpand(true);
+        search_entry.add_css_class("history-search");
 
         let clear_btn = Button::with_label("Clear");
         clear_btn.add_css_class("destructive-action");
+        clear_btn.add_css_class("history-clear-btn");
         clear_btn.set_tooltip_text(Some("Clear History"));
 
         top_bar.append(&search_entry);
@@ -425,7 +493,35 @@ impl SidePanel {
             .vexpand(true)
             .child(&list_view)
             .build();
-        root.append(&scrolled);
+
+        let fade = GtkBox::new(Orientation::Vertical, 0);
+        fade.set_valign(Align::End);
+        fade.set_halign(Align::Fill);
+        fade.set_height_request(67);
+        fade.set_can_target(false);
+        fade.add_css_class("history-list-fade");
+
+        let list_overlay = Overlay::new();
+        list_overlay.set_vexpand(true);
+        list_overlay.set_child(Some(&scrolled));
+        list_overlay.add_overlay(&fade);
+        root.append(&list_overlay);
+
+        {
+            let vadj = scrolled.vadjustment();
+            let update_fade = {
+                let fade = fade.clone();
+                move |adj: &gtk4::Adjustment| {
+                    let remaining = (adj.upper() - adj.page_size() - adj.value()).max(0.0);
+                    let opacity = (remaining / 48.0).clamp(0.0, 1.0);
+                    fade.set_opacity(opacity);
+                }
+            };
+            update_fade(&vadj);
+            let update_val = update_fade.clone();
+            vadj.connect_value_changed(move |adj| update_val(adj));
+            vadj.connect_changed(move |adj| update_fade(adj));
+        }
 
         let populate = {
             let db = db.clone();

@@ -27,6 +27,9 @@ fn main() -> glib::ExitCode {
 
     app.connect_activate(|app| {
         let db = Database::open_default().expect("Failed to open SQLite database");
+        if let Err(err) = db.seed_dummy_history_if_empty() {
+            eprintln!("Failed to seed dummy history: {err}");
+        }
         let settings = db.load_settings().unwrap_or_else(|err| {
             eprintln!("Failed to load settings, using defaults: {err}");
             AppSettings::default()

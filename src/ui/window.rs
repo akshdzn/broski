@@ -251,6 +251,16 @@ headerbar {
 .history-card-time {
     font-size: 0.82em;
 }
+.history-search {
+    border-radius: 20px;
+}
+.history-clear-btn {
+    border-radius: 9999px;
+}
+.history-list-fade {
+    background-image: linear-gradient(to top, @window_bg_color 0%, alpha(@window_bg_color, 0.0) 100%);
+    transition: opacity 150ms ease;
+}
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
