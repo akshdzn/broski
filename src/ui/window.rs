@@ -16,7 +16,7 @@ use crate::browser::autocomplete::{
     fetch_search_suggestions_sync, should_fetch_remote_suggestions,
 };
 use crate::browser::downloads::DownloadManager;
-use crate::browser::tab::{BrowserTab, TabCallbacks};
+use crate::browser::tab::{BrowserTab, TabCallbacks, format_zoom_percent, is_default_zoom};
 use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, TabLayoutMode};
@@ -177,6 +177,26 @@ headerbar {
 .url-progress-bar progress {
     min-height: 2px;
     border-radius: 0;
+}
+.url-zoom-btn {
+    font-size: 0.8em;
+    font-weight: 600;
+    padding: 2px 7px;
+    min-height: 0;
+    min-width: 0;
+    border-radius: 5px;
+    background-color: alpha(@window_fg_color, 0.10);
+    border: none;
+    box-shadow: none;
+}
+.url-zoom-btn:hover {
+    background-color: alpha(@window_fg_color, 0.18);
+}
+.url-zoom-btn:active {
+    background-color: alpha(@window_fg_color, 0.24);
+}
+entry.has-zoom-badge {
+    padding-right: 54px;
 }
 .autocomplete-popover contents {
     padding: 4px;
@@ -401,6 +421,7 @@ pub struct BrowserWindow {
     downloads_popover: DownloadsPopover,
     url_entry: Entry,
     url_overlay: Overlay,
+    zoom_btn: Button,
     url_box: GtkBox,
     autocomplete: AutocompletePopup,
     suppress_autocomplete: Rc<Cell<bool>>,
@@ -486,11 +507,22 @@ impl BrowserWindow {
         progress_bar.set_visible(false);
         progress_bar.add_css_class("url-progress-bar");
 
+        let zoom_btn = Button::new();
+        zoom_btn.set_halign(Align::End);
+        zoom_btn.set_valign(Align::Center);
+        zoom_btn.set_margin_end(6);
+        zoom_btn.set_focus_on_click(false);
+        zoom_btn.set_can_focus(false);
+        zoom_btn.set_visible(false);
+        zoom_btn.set_tooltip_text(Some("Reset zoom to 100% (Ctrl+0)"));
+        zoom_btn.add_css_class("url-zoom-btn");
+
         let url_overlay = Overlay::new();
         url_overlay.set_overflow(Overflow::Hidden);
         url_overlay.add_css_class("url-overlay");
         url_overlay.set_child(Some(&url_entry));
         url_overlay.add_overlay(&progress_bar);
+        url_overlay.add_overlay(&zoom_btn);
 
         let url_box = GtkBox::new(Orientation::Horizontal, 0);
         url_box.append(&url_overlay);
@@ -773,6 +805,7 @@ impl BrowserWindow {
             downloads_popover,
             url_entry,
             url_overlay,
+            zoom_btn,
             url_box,
             autocomplete,
             suppress_autocomplete: Rc::new(Cell::new(false)),
@@ -972,6 +1005,13 @@ impl BrowserWindow {
                         t.reload();
                     }
                 });
+            });
+        }
+
+        {
+            let b = self.clone();
+            self.zoom_btn.connect_clicked(move |_| {
+                b.with_active_tab(|t| t.reset_zoom());
             });
         }
 
@@ -1206,6 +1246,27 @@ impl BrowserWindow {
         {
             let sp = self.side_panel.clone();
             add_action("settings", Rc::new(move || sp.toggle_page("settings")));
+        }
+        {
+            let b = self.clone();
+            add_action(
+                "zoom-in",
+                Rc::new(move || b.with_active_tab(|t| t.zoom_in())),
+            );
+        }
+        {
+            let b = self.clone();
+            add_action(
+                "zoom-out",
+                Rc::new(move || b.with_active_tab(|t| t.zoom_out())),
+            );
+        }
+        {
+            let b = self.clone();
+            add_action(
+                "zoom-reset",
+                Rc::new(move || b.with_active_tab(|t| t.reset_zoom())),
+            );
         }
     }
 
@@ -1442,6 +1503,16 @@ impl BrowserWindow {
             self.progress_bar.set_visible(true);
         } else {
             self.progress_bar.set_visible(false);
+        }
+
+        let zoom = tab.zoom_level();
+        if is_default_zoom(zoom) {
+            self.zoom_btn.set_visible(false);
+            self.url_entry.remove_css_class("has-zoom-badge");
+        } else {
+            self.zoom_btn.set_label(&format_zoom_percent(zoom));
+            self.zoom_btn.set_visible(true);
+            self.url_entry.add_css_class("has-zoom-badge");
         }
 
         if !self.url_entry_is_focused()

@@ -24,6 +24,12 @@ fn main() -> glib::ExitCode {
     app.set_accels_for_action("win.history", &["<Ctrl>h"]);
     app.set_accels_for_action("win.settings", &["<Ctrl>comma"]);
     app.set_accels_for_action("win.toggle-tab-sidebar", &["<Ctrl>b"]);
+    app.set_accels_for_action(
+        "win.zoom-in",
+        &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],
+    );
+    app.set_accels_for_action("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]);
+    app.set_accels_for_action("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]);
 
     app.connect_activate(|app| {
         let db = Database::open_default().expect("Failed to open SQLite database");

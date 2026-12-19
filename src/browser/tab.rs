@@ -3,7 +3,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, EventControllerMotion, Image, Label, Orientation, Stack, gdk,
+    Align, Box as GtkBox, Button, EventControllerMotion, EventControllerScroll,
+    EventControllerScrollFlags, Image, Label, Orientation, PropagationPhase, Stack, gdk, glib,
     pango,
 };
 use webkit6::prelude::*;
@@ -19,6 +20,42 @@ use crate::ui::downloads_page::{DOWNLOADS_PAGE_URL, DownloadsPage};
 
 pub type CreateWebViewCallback =
     Rc<dyn Fn(&WebView, &NavigationAction) -> Option<gtk4::Widget>>;
+
+pub const DEFAULT_ZOOM_LEVEL: f64 = 1.0;
+
+const ZOOM_LEVELS: &[f64] = &[
+    0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.00, 1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00,
+    4.00, 5.00,
+];
+
+/// Returns the next zoom step above `current`, clamped to the maximum zoom level.
+pub fn next_zoom_in(current: f64) -> f64 {
+    ZOOM_LEVELS
+        .iter()
+        .copied()
+        .find(|&level| level > current + 0.001)
+        .unwrap_or(*ZOOM_LEVELS.last().unwrap())
+}
+
+/// Returns the next zoom step below `current`, clamped to the minimum zoom level.
+pub fn next_zoom_out(current: f64) -> f64 {
+    ZOOM_LEVELS
+        .iter()
+        .copied()
+        .rev()
+        .find(|&level| level < current - 0.001)
+        .unwrap_or(*ZOOM_LEVELS.first().unwrap())
+}
+
+/// Returns `true` when `zoom` is effectively 100%.
+pub fn is_default_zoom(zoom: f64) -> bool {
+    (zoom - DEFAULT_ZOOM_LEVEL).abs() < 0.005
+}
+
+/// Formats a WebKit zoom factor as a percentage string (e.g. `"125%"`).
+pub fn format_zoom_percent(zoom: f64) -> String {
+    format!("{}%", (zoom * 100.0).round() as i32)
+}
 
 /// Returns `true` when a navigation action is a middle-click on a link.
 pub fn is_middle_click_link(nav_type: NavigationType, mouse_button: u32) -> bool {
@@ -274,6 +311,64 @@ impl BrowserTab {
             });
         }
 
+        // Zoom level updates: notify window so URL bar zoom indicator stays synced.
+        {
+            let on_state_changed = callbacks.on_state_changed.clone();
+            web_view.connect_zoom_level_notify(move |_| {
+                on_state_changed(id);
+            });
+        }
+
+        // Ctrl+scroll wheel zooms the page instead of scrolling.
+        {
+            let internal_url = internal_url.clone();
+            let scroll_accum = Rc::new(Cell::new(0.0_f64));
+            let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
+            scroll_ctrl.set_propagation_phase(PropagationPhase::Capture);
+            scroll_ctrl.connect_scroll(move |ctrl, _dx, dy| {
+                let state = ctrl.current_event_state();
+                if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+                    scroll_accum.set(0.0);
+                    return glib::Propagation::Proceed;
+                }
+                if internal_url.borrow().is_some() {
+                    return glib::Propagation::Proceed;
+                }
+                let Some(wv) = ctrl.widget().and_downcast::<WebView>() else {
+                    return glib::Propagation::Proceed;
+                };
+                if dy.abs() < f64::EPSILON {
+                    return glib::Propagation::Stop;
+                }
+
+                let step_dir = if ctrl.unit() == gdk::ScrollUnit::Wheel {
+                    scroll_accum.set(0.0);
+                    if dy < 0.0 { 1 } else { -1 }
+                } else {
+                    let acc = scroll_accum.get() + dy;
+                    const TOUCHPAD_SCROLL_THRESHOLD: f64 = 24.0;
+                    if acc <= -TOUCHPAD_SCROLL_THRESHOLD {
+                        scroll_accum.set(0.0);
+                        1
+                    } else if acc >= TOUCHPAD_SCROLL_THRESHOLD {
+                        scroll_accum.set(0.0);
+                        -1
+                    } else {
+                        scroll_accum.set(acc);
+                        0
+                    }
+                };
+
+                if step_dir > 0 {
+                    wv.set_zoom_level(next_zoom_in(wv.zoom_level()));
+                } else if step_dir < 0 {
+                    wv.set_zoom_level(next_zoom_out(wv.zoom_level()));
+                }
+                glib::Propagation::Stop
+            });
+            web_view.add_controller(scroll_ctrl);
+        }
+
         // Load lifecycle: record chronological history on Committed and refresh nav buttons.
         {
             let db = db.clone();
@@ -483,6 +578,34 @@ impl BrowserTab {
         }
     }
 
+    pub fn zoom_level(&self) -> f64 {
+        if self.is_internal_page() {
+            DEFAULT_ZOOM_LEVEL
+        } else {
+            self.web_view.zoom_level()
+        }
+    }
+
+    pub fn zoom_in(&self) {
+        if !self.is_internal_page() {
+            self.web_view
+                .set_zoom_level(next_zoom_in(self.web_view.zoom_level()));
+        }
+    }
+
+    pub fn zoom_out(&self) {
+        if !self.is_internal_page() {
+            self.web_view
+                .set_zoom_level(next_zoom_out(self.web_view.zoom_level()));
+        }
+    }
+
+    pub fn reset_zoom(&self) {
+        if !self.is_internal_page() {
+            self.web_view.set_zoom_level(DEFAULT_ZOOM_LEVEL);
+        }
+    }
+
     pub fn set_active_style(&self, active: bool) {
         if active {
             self.tab_widget.add_css_class("active-tab");
@@ -534,9 +657,30 @@ impl BrowserTab {
 
 #[cfg(test)]
 mod tests {
-    use super::is_middle_click_link;
+    use super::{
+        DEFAULT_ZOOM_LEVEL, format_zoom_percent, is_default_zoom, is_middle_click_link,
+        next_zoom_in, next_zoom_out,
+    };
     use gtk4::gdk;
     use webkit6::NavigationType;
+
+    #[test]
+    fn zoom_steps_advance_and_clamp() {
+        assert_eq!(next_zoom_in(1.0), 1.1);
+        assert_eq!(next_zoom_in(1.1), 1.25);
+        assert_eq!(next_zoom_in(5.0), 5.0);
+
+        assert_eq!(next_zoom_out(1.0), 0.9);
+        assert_eq!(next_zoom_out(0.9), 0.8);
+        assert_eq!(next_zoom_out(0.25), 0.25);
+
+        assert!(is_default_zoom(DEFAULT_ZOOM_LEVEL));
+        assert!(is_default_zoom(1.001));
+        assert!(!is_default_zoom(1.1));
+        assert_eq!(format_zoom_percent(1.0), "100%");
+        assert_eq!(format_zoom_percent(1.25), "125%");
+        assert_eq!(format_zoom_percent(0.67), "67%");
+    }
 
     #[test]
     fn detects_middle_click_on_links_only() {
