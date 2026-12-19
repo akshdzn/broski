@@ -1,4 +1,5 @@
 pub mod autocomplete;
+pub mod clear_data_dialog;
 pub mod downloads_page;
 pub mod downloads_popover;
 pub mod popup;

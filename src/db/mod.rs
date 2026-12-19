@@ -212,6 +212,21 @@ impl Database {
         Ok(())
     }
 
+    pub fn delete_history_entry(&self, id: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        conn.execute("DELETE FROM history WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn clear_history_since(&self, min_visited_at: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        conn.execute(
+            "DELETE FROM history WHERE visited_at >= ?1",
+            params![min_visited_at],
+        )?;
+        Ok(())
+    }
+
     /// Seeds realistic dummy history entries when the history table is empty.
     pub fn seed_dummy_history_if_empty(&self) -> rusqlite::Result<()> {
         let count: i64 = self
@@ -596,6 +611,47 @@ mod tests {
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].url, "https://example.com");
         assert_eq!(all[1].url, "https://rust-lang.org");
+    }
+
+    #[test]
+    fn delete_entry_and_clear_since() {
+        let db = Database::open_in_memory().unwrap();
+        let now = Database::now_unix_secs();
+        {
+            let conn = db.conn.borrow();
+            conn.execute(
+                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                params!["https://old.example", "Old", now - 7200],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                params!["https://recent1.example", "Recent 1", now - 300],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                params!["https://recent2.example", "Recent 2", now - 60],
+            )
+            .unwrap();
+        }
+
+        let entries = db.search_history("", 10).unwrap();
+        assert_eq!(entries.len(), 3);
+        let recent2_id = entries
+            .iter()
+            .find(|e| e.url == "https://recent2.example")
+            .unwrap()
+            .id;
+
+        db.delete_history_entry(recent2_id).unwrap();
+        let after_single = db.search_history("", 10).unwrap();
+        assert_eq!(after_single.len(), 2);
+
+        db.clear_history_since(now - 900).unwrap();
+        let after_range = db.search_history("", 10).unwrap();
+        assert_eq!(after_range.len(), 1);
+        assert_eq!(after_range[0].url, "https://old.example");
     }
 
     #[test]

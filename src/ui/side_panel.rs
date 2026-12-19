@@ -4,16 +4,18 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CssProvider, DropDown, GestureDrag, Grid, Image,
+    Align, Box as GtkBox, Button, CssProvider, DropDown, GestureClick, GestureDrag, Grid, Image,
     InterfaceColorScheme, Label, ListItem, ListView, NoSelection, Orientation, Overflow, Overlay,
-    PolicyType, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry,
-    SignalListItemFactory, Stack, StackSwitcher, Switch, gdk, gio, glib, pango,
+    PolicyType, Popover, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry,
+    SignalListItemFactory, Stack, StackSwitcher, Switch, Window, gdk, gio, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
 use crate::browser::favicon;
+use crate::browser::site_data;
 use crate::db::Database;
 use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
+use crate::ui::clear_data_dialog;
 
 const DARK_CSS: &str = "
 window,
@@ -271,9 +273,15 @@ impl SidePanel {
         let next_row_id = Rc::new(Cell::new(0u64));
         let cancellables: Rc<RefCell<HashMap<String, gio::Cancellable>>> =
             Rc::new(RefCell::new(HashMap::new()));
+        let row_entries: Rc<RefCell<HashMap<String, HistoryEntry>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let refresh_cb: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
 
         {
             let next_row_id = next_row_id.clone();
+            let row_entries = row_entries.clone();
+            let db = db.clone();
+            let refresh_cb = refresh_cb.clone();
             factory.connect_setup(move |_, obj| {
                 let Some(list_item) = obj.downcast_ref::<ListItem>() else {
                     return;
@@ -339,6 +347,82 @@ impl SidePanel {
                 card_box.append(&meta_box);
                 card_box.set_visible(false);
 
+                // Right-click context menu on history card
+                let right_click = GestureClick::new();
+                right_click.set_button(gdk::BUTTON_SECONDARY);
+                {
+                    let card_weak = card_box.downgrade();
+                    let row_entries = row_entries.clone();
+                    let db = db.clone();
+                    let refresh_cb = refresh_cb.clone();
+                    right_click.connect_pressed(move |gesture, _, x, y| {
+                        let Some(card) = card_weak.upgrade() else {
+                            return;
+                        };
+                        let key = card.widget_name().to_string();
+                        let Some(entry) = row_entries.borrow().get(&key).cloned() else {
+                            return;
+                        };
+                        gesture.set_state(gtk4::EventSequenceState::Claimed);
+
+                        let popover = Popover::new();
+                        popover.set_has_arrow(false);
+                        popover.add_css_class("history-context-popover");
+                        popover.set_parent(&card);
+                        popover.set_pointing_to(Some(&gdk::Rectangle::new(
+                            x as i32, y as i32, 1, 1,
+                        )));
+
+                        let menu_box = GtkBox::new(Orientation::Vertical, 2);
+                        let delete_entry_btn = Button::with_label("Delete entry");
+                        delete_entry_btn.add_css_class("flat");
+                        delete_entry_btn.add_css_class("history-context-btn");
+
+                        let delete_site_btn = Button::with_label("Delete all site data");
+                        delete_site_btn.add_css_class("flat");
+                        delete_site_btn.add_css_class("history-context-btn");
+                        delete_site_btn.add_css_class("destructive-action");
+
+                        menu_box.append(&delete_entry_btn);
+                        menu_box.append(&delete_site_btn);
+                        popover.set_child(Some(&menu_box));
+
+                        let pop_close = popover.clone();
+                        popover.connect_closed(move |_| {
+                            pop_close.unparent();
+                        });
+
+                        {
+                            let pop = popover.clone();
+                            let db = db.clone();
+                            let refresh_cb = refresh_cb.clone();
+                            let entry_id = entry.id;
+                            delete_entry_btn.connect_clicked(move |_| {
+                                if let Err(err) = db.delete_history_entry(entry_id) {
+                                    eprintln!("Failed to delete history entry: {err}");
+                                }
+                                pop.popdown();
+                                if let Some(cb) = refresh_cb.borrow().as_ref() {
+                                    cb();
+                                }
+                            });
+                        }
+
+                        {
+                            let pop = popover.clone();
+                            let entry_url = entry.url.clone();
+                            delete_site_btn.connect_clicked(move |_| {
+                                site_data::remove_site_data_for_url(&entry_url);
+                                favicon::remove_cached_favicon(&entry_url);
+                                pop.popdown();
+                            });
+                        }
+
+                        popover.popup();
+                    });
+                }
+                card_box.add_controller(right_click);
+
                 // 4. Empty state label
                 let empty_lbl = Label::new(Some("No history entries"));
                 empty_lbl.set_halign(Align::Center);
@@ -357,6 +441,7 @@ impl SidePanel {
 
         {
             let cancellables = cancellables.clone();
+            let row_entries = row_entries.clone();
             factory.connect_bind(move |_, obj| {
                 let Some(list_item) = obj.downcast_ref::<ListItem>() else {
                     return;
@@ -382,6 +467,7 @@ impl SidePanel {
                 empty_lbl.set_visible(false);
 
                 let row_key = card_box.widget_name().to_string();
+                row_entries.borrow_mut().remove(&row_key);
                 if let Some(prev) = cancellables.borrow_mut().remove(&row_key) {
                     prev.cancel();
                 }
@@ -400,6 +486,7 @@ impl SidePanel {
                         list_item.set_selectable(false);
                     }
                     HistoryTimelineItem::Entry(entry) => {
+                        row_entries.borrow_mut().insert(row_key.clone(), entry.clone());
                         let header_row = card_box.first_child().and_downcast::<GtkBox>().unwrap();
                         let favicon_img = header_row.first_child().and_downcast::<Image>().unwrap();
                         let title_lbl = favicon_img.next_sibling().and_downcast::<Label>().unwrap();
@@ -463,6 +550,7 @@ impl SidePanel {
 
         {
             let cancellables = cancellables.clone();
+            let row_entries = row_entries.clone();
             factory.connect_unbind(move |_, obj| {
                 let Some(list_item) = obj.downcast_ref::<ListItem>() else {
                     return;
@@ -477,6 +565,7 @@ impl SidePanel {
                     .and_then(|w| w.downcast::<GtkBox>().ok())
                 {
                     let row_key = card_box.widget_name().to_string();
+                    row_entries.borrow_mut().remove(&row_key);
                     if let Some(prev) = cancellables.borrow_mut().remove(&row_key) {
                         prev.cancel();
                     }
@@ -556,18 +645,21 @@ impl SidePanel {
             let db = db.clone();
             let populate = populate.clone();
             let search_entry = search_entry.clone();
+            let clear_btn_ref = clear_btn.clone();
             clear_btn.connect_clicked(move |_| {
-                if let Err(err) = db.clear_history() {
-                    eprintln!("Failed to clear history: {err}");
-                }
-                favicon::clear_favicon_cache();
-                if let Some(favicon_db) = webkit6::NetworkSession::default()
-                    .and_then(|s| s.website_data_manager())
-                    .and_then(|dm| dm.favicon_database())
-                {
-                    favicon_db.clear();
-                }
-                populate(search_entry.text().as_str());
+                let parent = clear_btn_ref
+                    .root()
+                    .and_then(|r| r.downcast::<Window>().ok());
+                let on_cleared: Rc<dyn Fn()> = {
+                    let populate = populate.clone();
+                    let search_entry = search_entry.clone();
+                    Rc::new(move || populate(search_entry.text().as_str()))
+                };
+                clear_data_dialog::show_clear_data_dialog(
+                    parent.as_ref(),
+                    db.clone(),
+                    on_cleared,
+                );
             });
         }
 
@@ -590,6 +682,7 @@ impl SidePanel {
             let search_entry = search_entry;
             Rc::new(move || populate(search_entry.text().as_str()))
         };
+        *refresh_cb.borrow_mut() = Some(refresh.clone());
 
         (root, refresh)
     }

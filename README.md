@@ -19,11 +19,11 @@ lightweight linux browser. WIP
 - [x] File downloads manager (progress, open downloaded folder) (Barebones)
 - [x] Page zoom controls (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) + scroll wheel
 - [x] Fullscreen support (`F11` and HTML5 video fullscreen)
+- [x] Cookie & site data management (inspect and clear per-site storage)
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
 - [ ] Find in page (`Ctrl+F` with match count and next/previous navigation)
 - [ ] Private / incognito browsing mode (ephemeral session, no history recording)
 - [ ] Session restore & reopen closed tab (`Ctrl+Shift+T`, restore tabs on startup)
-- [ ] Cookie & site data management (inspect and clear per-site storage)
 - [ ] Site permissions prompts (camera, microphone, geolocation, notifications)
 - [ ] Print & save page as PDF (`Ctrl+P` / `Ctrl+S`)
 - [ ] Custom context menu actions (open in new tab, copy link, save image, inspect)

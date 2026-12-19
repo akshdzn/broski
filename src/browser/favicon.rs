@@ -45,6 +45,14 @@ pub fn clear_favicon_cache() {
     FAVICON_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
+pub fn remove_cached_favicon(url: &str) {
+    if let Some(origin) = origin_of(url) {
+        FAVICON_CACHE.with(|cache| {
+            cache.borrow_mut().remove(&origin);
+        });
+    }
+}
+
 /// Resolves a favicon for `web_view` after load completion when `WebView::favicon()`
 /// is missing or WebKit's `FaviconDatabase` fails (common on SPAs / multi-icon sites like YouTube).
 pub fn resolve_tab_favicon(web_view: &WebView, icon_image: &Image) {

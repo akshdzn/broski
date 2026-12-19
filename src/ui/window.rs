@@ -384,6 +384,33 @@ entry.has-zoom-badge {
 .history-clear-btn {
     border-radius: 9999px;
 }
+.history-context-popover contents {
+    padding: 4px;
+    border-radius: 10px;
+}
+.history-context-btn {
+    padding: 6px 10px;
+    border-radius: 6px;
+}
+.history-context-btn label {
+    font-weight: 500;
+}
+.clear-data-dialog {
+    background-color: @window_bg_color;
+}
+.clear-data-range-label {
+    font-weight: 600;
+    color: @accent_color;
+}
+.clear-data-subtitle {
+    font-size: 0.85em;
+    opacity: 0.7;
+}
+.clear-data-option-row {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background-color: alpha(@window_fg_color, 0.05);
+}
 .history-list-fade {
     background-image: linear-gradient(to top, @window_bg_color 0%, alpha(@window_bg_color, 0.0) 100%);
     transition: opacity 150ms ease;
