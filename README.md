@@ -17,9 +17,9 @@ lightweight linux browser. WIP
 - [x] Developer tools / inspector toggle
 - [x] Core keyboard shortcuts (`Ctrl+T`, `Ctrl+R`, `Ctrl+B`, `Alt+Left/Right`, `Escape`)
 - [x] File downloads manager (progress, open downloaded folder) (Barebones)
+- [x] Page zoom controls (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) + scroll wheel
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
 - [ ] Find in page (`Ctrl+F` with match count and next/previous navigation)
-- [ ] Page zoom controls (`Ctrl++`, `Ctrl+-`, `Ctrl+0`)
 - [ ] Private / incognito browsing mode (ephemeral session, no history recording)
 - [ ] Session restore & reopen closed tab (`Ctrl+Shift+T`, restore tabs on startup)
 - [ ] Cookie & site data management (inspect and clear per-site storage)
