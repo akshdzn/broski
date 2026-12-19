@@ -97,6 +97,7 @@ pub struct TabCallbacks {
     pub on_state_changed: Rc<dyn Fn(u64)>,
     pub on_open_new_tab: Rc<dyn Fn(&str)>,
     pub on_create_web_view: CreateWebViewCallback,
+    pub on_fullscreen_changed: Rc<dyn Fn(u64, bool)>,
 }
 
 /// Represents one browser tab: its `content_stack` (`WebView` + native `broski://` pages),
@@ -316,6 +317,22 @@ impl BrowserTab {
             let on_state_changed = callbacks.on_state_changed.clone();
             web_view.connect_zoom_level_notify(move |_| {
                 on_state_changed(id);
+            });
+        }
+
+        // Fullscreen transitions (e.g., HTML5 video fullscreen).
+        {
+            let on_fullscreen_changed = callbacks.on_fullscreen_changed.clone();
+            web_view.connect_enter_fullscreen(move |_| {
+                on_fullscreen_changed(id, true);
+                false
+            });
+        }
+        {
+            let on_fullscreen_changed = callbacks.on_fullscreen_changed.clone();
+            web_view.connect_leave_fullscreen(move |_| {
+                on_fullscreen_changed(id, false);
+                false
             });
         }
 

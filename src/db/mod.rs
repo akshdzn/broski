@@ -271,6 +271,21 @@ impl Database {
                 "enable_search_suggestions" => {
                     settings.enable_search_suggestions = value == "true"
                 }
+                "window_width" => {
+                    if let Ok(w) = value.parse::<i32>()
+                        && w >= 320
+                    {
+                        settings.window_width = w;
+                    }
+                }
+                "window_height" => {
+                    if let Ok(h) = value.parse::<i32>()
+                        && h >= 240
+                    {
+                        settings.window_height = h;
+                    }
+                }
+                "window_maximized" => settings.window_maximized = value == "true",
                 _ => {}
             }
         }
@@ -280,6 +295,8 @@ impl Database {
     pub fn save_settings(&self, settings: &AppSettings) -> rusqlite::Result<()> {
         let mut conn = self.conn.borrow_mut();
         let tx = conn.transaction()?;
+        let width_str = settings.window_width.to_string();
+        let height_str = settings.window_height.to_string();
         let pairs = [
             ("homepage", settings.homepage.as_str()),
             ("search_engine", settings.search_engine.as_str()),
@@ -309,8 +326,43 @@ impl Database {
                     "false"
                 },
             ),
+            ("window_width", width_str.as_str()),
+            ("window_height", height_str.as_str()),
+            (
+                "window_maximized",
+                if settings.window_maximized {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
         ];
 
+        for (key, value) in pairs {
+            tx.execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+        }
+        tx.commit()
+    }
+
+    pub fn save_window_geometry(
+        &self,
+        width: i32,
+        height: i32,
+        maximized: bool,
+    ) -> rusqlite::Result<()> {
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction()?;
+        let width_str = width.to_string();
+        let height_str = height.to_string();
+        let pairs = [
+            ("window_width", width_str.as_str()),
+            ("window_height", height_str.as_str()),
+            ("window_maximized", if maximized { "true" } else { "false" }),
+        ];
         for (key, value) in pairs {
             tx.execute(
                 "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -511,10 +563,19 @@ mod tests {
             enable_javascript: false,
             enable_developer_extras: true,
             enable_search_suggestions: false,
+            window_width: 1440,
+            window_height: 900,
+            window_maximized: true,
         };
         db.save_settings(&custom).unwrap();
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded, custom);
+
+        db.save_window_geometry(1024, 720, false).unwrap();
+        let after_geom = db.load_settings().unwrap();
+        assert_eq!(after_geom.window_width, 1024);
+        assert_eq!(after_geom.window_height, 720);
+        assert!(!after_geom.window_maximized);
     }
 
     #[test]

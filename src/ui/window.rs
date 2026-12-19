@@ -31,6 +31,9 @@ const BROWSER_CSS: &str = "
 window.csd {
     border-radius: 16px;
 }
+window.csd.fullscreen-window {
+    border-radius: 0;
+}
 headerbar {
     border-top-left-radius: 16px;
     border-top-right-radius: 16px;
@@ -81,6 +84,9 @@ headerbar {
 }
 .webview-stack {
     border-radius: 8px;
+}
+.webview-stack.fullscreen-stack {
+    border-radius: 0;
 }
 .tab-sidebar {
     background-color: @window_bg_color;
@@ -404,7 +410,6 @@ pub struct BrowserWindow {
     app_settings: Rc<RefCell<AppSettings>>,
     webkit_settings: WebKitSettings,
     header_bar: HeaderBar,
-    empty_titlebar: GtkBox,
     tab_bar_row: GtkBox,
     tab_strip: GtkBox,
     tab_sidebar: TabSidebar,
@@ -430,6 +435,9 @@ pub struct BrowserWindow {
     tabs: Rc<RefCell<Vec<BrowserTab>>>,
     active_tab_id: Rc<Cell<Option<u64>>>,
     next_tab_id: Rc<Cell<u64>>,
+    saved_window_width: Rc<Cell<i32>>,
+    saved_window_height: Rc<Cell<i32>>,
+    saved_window_maximized: Rc<Cell<bool>>,
 }
 
 impl BrowserWindow {
@@ -438,12 +446,19 @@ impl BrowserWindow {
         apply_theme(initial_settings.theme);
         let download_manager = DownloadManager::new(db.clone());
 
+        let saved_window_width = Rc::new(Cell::new(initial_settings.window_width.max(320)));
+        let saved_window_height = Rc::new(Cell::new(initial_settings.window_height.max(240)));
+        let saved_window_maximized = Rc::new(Cell::new(initial_settings.window_maximized));
+
         let window = ApplicationWindow::builder()
             .application(app)
             .title("Broski")
-            .default_width(1200)
-            .default_height(800)
+            .default_width(saved_window_width.get())
+            .default_height(saved_window_height.get())
             .build();
+        if saved_window_maximized.get() {
+            window.maximize();
+        }
 
         let webkit_settings = WebKitSettings::new();
         webkit_settings.set_enable_javascript(initial_settings.enable_javascript);
@@ -458,9 +473,7 @@ impl BrowserWindow {
         // 1. Integrated Titlebar + Top Toolbar (Safari-style)
         let header_bar = HeaderBar::new();
         header_bar.set_show_title_buttons(true);
-
-        let empty_titlebar = GtkBox::new(Orientation::Horizontal, 0);
-        empty_titlebar.set_visible(false);
+        window.set_titlebar(Some(&header_bar));
 
         let back_btn = Button::from_icon_name("go-previous-symbolic");
         back_btn.set_tooltip_text(Some("Back (Alt+Left)"));
@@ -711,9 +724,13 @@ impl BrowserWindow {
             let revealer_weak = window_controls_revealer.downgrade();
             let root_weak = root.downgrade();
             let stack_weak = stack.downgrade();
+            let window_weak = window.downgrade();
             let app_settings = app_settings.clone();
             root_motion.connect_motion(move |_, x, y| {
                 drag_active.set(false);
+                if window_weak.upgrade().is_some_and(|w| w.is_fullscreen()) {
+                    return;
+                }
                 if app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
                     return;
                 }
@@ -788,7 +805,6 @@ impl BrowserWindow {
             app_settings,
             webkit_settings,
             header_bar,
-            empty_titlebar,
             tab_bar_row,
             tab_strip,
             tab_sidebar,
@@ -814,6 +830,9 @@ impl BrowserWindow {
             tabs: Rc::new(RefCell::new(Vec::new())),
             active_tab_id: Rc::new(Cell::new(None)),
             next_tab_id: Rc::new(Cell::new(1)),
+            saved_window_width,
+            saved_window_height,
+            saved_window_maximized,
         };
 
         {
@@ -888,7 +907,7 @@ impl BrowserWindow {
         if is_vertical {
             self.tab_bar_row.set_visible(false);
             self.header_bar.set_title_widget(None::<&gtk4::Widget>);
-            self.window.set_titlebar(Some(&self.empty_titlebar));
+            self.header_bar.set_visible(false);
             self.url_entry.set_width_chars(12);
             self.url_entry.set_max_width_chars(0);
             self.url_entry.set_hexpand(true);
@@ -950,17 +969,99 @@ impl BrowserWindow {
             self.tab_strip.set_spacing(4);
             self.tab_bar_row.append(&self.tab_strip);
 
-            self.window.set_titlebar(Some(&self.header_bar));
+            self.header_bar.set_visible(true);
             self.tab_bar_row.set_visible(true);
 
             for tab in self.tabs.borrow().iter() {
                 tab.set_layout_mode(false, false);
             }
         }
+        if self.window.is_fullscreen() {
+            self.set_fullscreen_chrome(true);
+        }
+    }
+
+    fn capture_window_geometry(&self) {
+        if self.window.is_fullscreen() {
+            return;
+        }
+        let maximized = self.window.is_maximized();
+        self.saved_window_maximized.set(maximized);
+        if !maximized {
+            let w = self.window.width();
+            let h = self.window.height();
+            if w >= 320 && h >= 240 {
+                self.saved_window_width.set(w);
+                self.saved_window_height.set(h);
+            }
+        }
+    }
+
+    fn persist_window_geometry(&self) {
+        self.capture_window_geometry();
+        let w = self.saved_window_width.get().max(320);
+        let h = self.saved_window_height.get().max(240);
+        let maximized = self.saved_window_maximized.get();
+        {
+            let mut settings = self.app_settings.borrow_mut();
+            settings.window_width = w;
+            settings.window_height = h;
+            settings.window_maximized = maximized;
+        }
+        if let Err(err) = self.db.save_window_geometry(w, h, maximized) {
+            eprintln!("Failed to save window geometry: {err}");
+        }
+    }
+
+    fn set_fullscreen_chrome(&self, fullscreen: bool) {
+        if fullscreen {
+            self.autocomplete.hide();
+            self.downloads_popover.unparent();
+            self.window.add_css_class("fullscreen-window");
+            self.stack.add_css_class("fullscreen-stack");
+            self.header_bar.set_visible(false);
+            self.window_controls_revealer.set_reveal_child(false);
+            self.window_controls_revealer.set_visible(false);
+            self.tab_bar_row.set_visible(false);
+            self.tab_sidebar.root.set_visible(false);
+            self.side_panel.revealer.set_visible(false);
+            self.stack.set_margin_top(0);
+            self.stack.set_margin_bottom(0);
+            self.stack.set_margin_start(0);
+            self.stack.set_margin_end(0);
+        } else {
+            self.window.remove_css_class("fullscreen-window");
+            self.stack.remove_css_class("fullscreen-stack");
+            self.side_panel.revealer.set_visible(true);
+            self.stack.set_margin_bottom(8);
+            self.stack.set_margin_end(8);
+            if self.app_settings.borrow().tab_layout == TabLayoutMode::Vertical {
+                self.header_bar.set_visible(false);
+                self.tab_sidebar.root.set_visible(true);
+                self.stack.set_margin_top(8);
+                self.stack
+                    .set_margin_start(if self.tab_sidebar.is_compact() { 0 } else { 3 });
+            } else {
+                self.header_bar.set_visible(true);
+                self.tab_bar_row.set_visible(true);
+                self.stack.set_margin_top(6);
+                self.stack.set_margin_start(8);
+            }
+            let w = self.saved_window_width.get().max(320);
+            let h = self.saved_window_height.get().max(240);
+            self.window.set_default_size(w, h);
+            if self.saved_window_maximized.get() {
+                self.window.maximize();
+            } else if self.window.is_maximized() {
+                self.window.unmaximize();
+            }
+        }
     }
 
     fn toggle_compact_sidebar(&self) {
-        if self.app_settings.borrow().tab_layout != TabLayoutMode::Vertical {
+        if self.window.is_fullscreen()
+            || self.app_settings.borrow().tab_layout != TabLayoutMode::Vertical
+        {
             return;
         }
         self.autocomplete.hide();
@@ -973,6 +1074,38 @@ impl BrowserWindow {
     }
 
     fn wire_controls(&self) {
+        {
+            let b = self.clone();
+            self.window.connect_default_width_notify(move |_| {
+                b.capture_window_geometry();
+            });
+        }
+        {
+            let b = self.clone();
+            self.window.connect_default_height_notify(move |_| {
+                b.capture_window_geometry();
+            });
+        }
+        {
+            let b = self.clone();
+            self.window.connect_maximized_notify(move |_| {
+                b.capture_window_geometry();
+            });
+        }
+        {
+            let b = self.clone();
+            self.window.connect_close_request(move |_| {
+                b.persist_window_geometry();
+                glib::Propagation::Proceed
+            });
+        }
+        {
+            let b = self.clone();
+            self.window.connect_fullscreened_notify(move |win| {
+                b.set_fullscreen_chrome(win.is_fullscreen());
+            });
+        }
+
         {
             let b = self.clone();
             self.new_tab_btn.connect_clicked(move |_| {
@@ -1268,6 +1401,20 @@ impl BrowserWindow {
                 Rc::new(move || b.with_active_tab(|t| t.reset_zoom())),
             );
         }
+        {
+            let b = self.clone();
+            add_action(
+                "fullscreen",
+                Rc::new(move || {
+                    if b.window.is_fullscreen() {
+                        b.window.unfullscreen();
+                    } else {
+                        b.capture_window_geometry();
+                        b.window.fullscreen();
+                    }
+                }),
+            );
+        }
     }
 
     fn make_tab_callbacks(&self) -> TabCallbacks {
@@ -1295,6 +1442,25 @@ impl BrowserWindow {
             on_create_web_view: {
                 let b = self.clone();
                 Rc::new(move |parent_wv, nav_action| b.handle_create_web_view(parent_wv, nav_action))
+            },
+            on_fullscreen_changed: {
+                let b = self.clone();
+                Rc::new(move |tab_id, fullscreen| {
+                    if b.active_tab_id.get() == Some(tab_id) {
+                        if fullscreen {
+                            b.capture_window_geometry();
+                            b.set_fullscreen_chrome(true);
+                            if !b.window.is_fullscreen() {
+                                b.window.fullscreen();
+                            }
+                        } else {
+                            if b.window.is_fullscreen() {
+                                b.window.unfullscreen();
+                            }
+                            b.set_fullscreen_chrome(false);
+                        }
+                    }
+                })
             },
         }
     }

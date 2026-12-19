@@ -24,6 +24,7 @@ fn main() -> glib::ExitCode {
     app.set_accels_for_action("win.history", &["<Ctrl>h"]);
     app.set_accels_for_action("win.settings", &["<Ctrl>comma"]);
     app.set_accels_for_action("win.toggle-tab-sidebar", &["<Ctrl>b"]);
+    app.set_accels_for_action("win.fullscreen", &["F11"]);
     app.set_accels_for_action(
         "win.zoom-in",
         &["<Ctrl>plus", "<Ctrl>equal", "<Ctrl>KP_Add"],

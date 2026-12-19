@@ -736,7 +736,8 @@ impl SidePanel {
                     .get(l_idx)
                     .unwrap_or(&LAYOUT_OPTIONS[0])
                     .1;
-                let prev_layout = current_settings.borrow().tab_layout;
+                let prev = current_settings.borrow().clone();
+                let prev_layout = prev.tab_layout;
                 let updated = AppSettings {
                     homepage: HOMEPAGE_OPTIONS
                         .get(h_idx)
@@ -753,6 +754,7 @@ impl SidePanel {
                     enable_javascript: js_switch.is_active(),
                     enable_developer_extras: dev_switch.is_active(),
                     enable_search_suggestions: suggestions_switch.is_active(),
+                    ..prev
                 };
 
                 if let Err(err) = db.save_settings(&updated) {
