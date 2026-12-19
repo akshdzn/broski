@@ -18,6 +18,13 @@ use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
 use crate::ui::clear_data_dialog;
 
 const DARK_CSS: &str = "
+@define-color window_bg_color #111111;
+@define-color view_bg_color #111111;
+@define-color headerbar_bg_color #111111;
+@define-color popover_bg_color #161616;
+@define-color dialog_bg_color #141414;
+@define-color card_bg_color #1a1a1a;
+
 window,
 window.background,
 window.csd,
@@ -25,11 +32,127 @@ headerbar,
 .tab-strip-row,
 .side-panel,
 .tab-sidebar,
-.top-window-controls {
+.top-window-controls,
+.clear-data-dialog {
     background-color: #111111;
+    background-image: none;
+}
+
+/* Floating menus, popovers, and context menus */
+popover,
+popover.background,
+popover.menu {
+    background: transparent;
+}
+popover > contents,
+popover.background > contents,
+popover.menu > contents,
+.autocomplete-popover > contents,
+.downloads-popover > contents,
+.history-context-popover > contents {
+    background-color: #161616;
+    background-image: none;
+    color: @window_fg_color;
+    border: 1px solid alpha(white, 0.10);
+    box-shadow: 0 6px 20px alpha(black, 0.65);
+}
+popover > arrow,
+popover.background > arrow,
+popover.menu > arrow {
+    background-color: #161616;
+    border: 1px solid alpha(white, 0.10);
+}
+popover separator,
+popover.menu separator {
+    background-color: alpha(white, 0.08);
+}
+popover.menu modelbutton,
+.history-context-btn {
+    background-color: transparent;
+    background-image: none;
+    color: @window_fg_color;
+    border: none;
+    box-shadow: none;
+}
+popover.menu modelbutton:hover,
+popover.menu modelbutton:selected,
+.history-context-btn:hover {
+    background-color: alpha(white, 0.09);
+}
+popover.menu modelbutton:active,
+.history-context-btn:active {
+    background-color: alpha(white, 0.14);
+}
+button.destructive-action.history-context-btn {
+    background-color: transparent;
+    background-image: none;
+    color: #ff7b7b;
+}
+button.destructive-action.history-context-btn:hover {
+    background-color: #432022;
+}
+
+/* Dropdowns and their popup lists */
+dropdown > button,
+dropdown > button.toggle {
+    background-color: #1a1a1a;
+    background-image: none;
+    color: @window_fg_color;
+    border: 1px solid alpha(white, 0.10);
+    box-shadow: none;
+}
+dropdown > button:hover,
+dropdown > button.toggle:hover {
+    background-color: #222222;
+}
+dropdown > button:active,
+dropdown > button:checked,
+dropdown > button.toggle:checked {
+    background-color: #262626;
+}
+dropdown popover > contents {
+    background-color: #161616;
+    background-image: none;
+    border: 1px solid alpha(white, 0.10);
+    box-shadow: 0 6px 20px alpha(black, 0.65);
+}
+dropdown popover listview,
+dropdown popover listview.view {
+    background-color: transparent;
+    color: @window_fg_color;
+}
+dropdown popover listview > row {
+    background-color: transparent;
+    border-radius: 6px;
+}
+dropdown popover listview > row:hover {
+    background-color: alpha(white, 0.09);
+}
+dropdown popover listview > row:selected {
+    background-color: alpha(white, 0.14);
+}
+
+/* Tooltips */
+tooltip,
+tooltip.background {
+    background-color: #161616;
+    background-image: none;
+    color: @window_fg_color;
+    border: 1px solid alpha(white, 0.10);
+    border-radius: 8px;
+}
+
+/* Entries, switches, and existing dark overrides */
+entry {
+    background-color: alpha(white, 0.07);
+    color: @window_fg_color;
 }
 .history-search {
     background-color: alpha(@window_fg_color, 0.08);
+}
+.clear-data-option-row {
+    background-color: #181818;
+    border: 1px solid alpha(white, 0.06);
 }
 button.destructive-action.history-clear-btn,
 .history-clear-btn {

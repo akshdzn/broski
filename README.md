@@ -4,6 +4,7 @@ lightweight linux browser. WIP
 ## Todo
 
 - [x] resolve logins (fix popups)
+- [ ] custom start screen
 - [ ] profiles
 
 ### Basic Browser Functionality
