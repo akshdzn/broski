@@ -10,7 +10,7 @@ use gtk4::{
 use webkit6::prelude::*;
 use webkit6::{
     FindOptions, LoadEvent, NavigationAction, NavigationPolicyDecision, NavigationType,
-    PolicyDecisionType, Settings as WebKitSettings, WebView,
+    PolicyDecisionType, PrintOperation, Settings as WebKitSettings, WebView,
 };
 
 use crate::browser::downloads::DownloadManager;
@@ -1065,6 +1065,17 @@ impl BrowserTab {
         if let Some(inspector) = self.web_view.inspector() {
             inspector.show();
         }
+    }
+
+    pub fn print(&self, parent: &impl IsA<gtk4::Window>) {
+        if self.is_internal_page() {
+            return;
+        }
+        let op = PrintOperation::new(&self.web_view);
+        op.connect_failed(|_, err| {
+            eprintln!("Print failed: {err}");
+        });
+        op.run_dialog(Some(parent));
     }
 
     pub fn find_text(&self, query: &str) {

@@ -23,9 +23,9 @@ lightweight linux browser. WIP
 - [x] Cookie & site data management (inspect and clear per-site storage)
 - [x] Security / HTTPS certificate status indicator in the address bar
 - [x] Find in page (`Ctrl+F` with match count and next/previous navigation)
+- [x] Print & save page as PDF (`Ctrl+P`)
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
 - [ ] Private / incognito browsing mode (ephemeral session, no history recording)
 - [ ] Session restore & reopen closed tab (`Ctrl+Shift+T`, restore tabs on startup)
 - [ ] Site permissions prompts (camera, microphone, geolocation, notifications)
-- [ ] Print & save page as PDF (`Ctrl+P` / `Ctrl+S`)
 - [ ] Custom context menu actions (open in new tab, copy link, save image, inspect)

@@ -597,6 +597,7 @@ type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
 type OpenInspectorCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindInPageCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type PrintCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindQueryCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 type FindActionCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
@@ -784,6 +785,7 @@ impl BrowserWindow {
         let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
         let open_inspector_cb: OpenInspectorCallback = Rc::new(RefCell::new(None));
         let find_in_page_cb: FindInPageCallback = Rc::new(RefCell::new(None));
+        let print_cb: PrintCallback = Rc::new(RefCell::new(None));
         let find_query_cb: FindQueryCallback = Rc::new(RefCell::new(None));
         let find_next_cb: FindActionCallback = Rc::new(RefCell::new(None));
         let find_prev_cb: FindActionCallback = Rc::new(RefCell::new(None));
@@ -802,6 +804,14 @@ impl BrowserWindow {
                 let find_in_page_cb = find_in_page_cb.clone();
                 Rc::new(move || {
                     if let Some(cb) = find_in_page_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let print_cb = print_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = print_cb.borrow().as_ref() {
                         cb();
                     }
                 })
@@ -1152,6 +1162,12 @@ impl BrowserWindow {
             let b = browser.clone();
             *find_in_page_cb.borrow_mut() = Some(Rc::new(move || {
                 b.open_find_bar();
+            }));
+        }
+        {
+            let b = browser.clone();
+            *print_cb.borrow_mut() = Some(Rc::new(move || {
+                b.with_active_tab(|t| t.print(&b.window));
             }));
         }
         {
@@ -1681,6 +1697,13 @@ impl BrowserWindow {
         {
             let b = self.clone();
             add_action("find", Rc::new(move || b.open_find_bar()));
+        }
+        {
+            let b = self.clone();
+            add_action(
+                "print",
+                Rc::new(move || b.with_active_tab(|t| t.print(&b.window))),
+            );
         }
         {
             let b = self.clone();
