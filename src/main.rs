@@ -18,6 +18,7 @@ fn main() -> glib::ExitCode {
     app.set_accels_for_action("win.new-tab", &["<Ctrl>t"]);
     app.set_accels_for_action("win.close-tab", &["<Ctrl>w"]);
     app.set_accels_for_action("win.focus-url", &["<Ctrl>l"]);
+    app.set_accels_for_action("win.find", &["<Ctrl>f"]);
     app.set_accels_for_action("win.reload", &["<Ctrl>r", "F5"]);
     app.set_accels_for_action("win.back", &["<Alt>Left"]);
     app.set_accels_for_action("win.forward", &["<Alt>Right"]);

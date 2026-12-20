@@ -22,8 +22,8 @@ lightweight linux browser. WIP
 - [x] Fullscreen support (`F11` and HTML5 video fullscreen)
 - [x] Cookie & site data management (inspect and clear per-site storage)
 - [x] Security / HTTPS certificate status indicator in the address bar
+- [x] Find in page (`Ctrl+F` with match count and next/previous navigation)
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
-- [ ] Find in page (`Ctrl+F` with match count and next/previous navigation)
 - [ ] Private / incognito browsing mode (ephemeral session, no history recording)
 - [ ] Session restore & reopen closed tab (`Ctrl+Shift+T`, restore tabs on startup)
 - [ ] Site permissions prompts (camera, microphone, geolocation, notifications)

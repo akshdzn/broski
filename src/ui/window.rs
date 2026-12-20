@@ -17,7 +17,7 @@ use crate::browser::autocomplete::{
 };
 use crate::browser::downloads::DownloadManager;
 use crate::browser::tab::{
-    BrowserTab, PageSecurity, TabCallbacks, format_zoom_percent, is_default_zoom,
+    BrowserTab, FindState, PageSecurity, TabCallbacks, format_zoom_percent, is_default_zoom,
 };
 use crate::browser::url::normalize_input;
 use crate::db::Database;
@@ -25,6 +25,7 @@ use crate::db::models::{AppSettings, TabLayoutMode};
 use crate::ui::autocomplete::AutocompletePopup;
 use crate::ui::downloads_page::DOWNLOADS_PAGE_URL;
 use crate::ui::downloads_popover::DownloadsPopover;
+use crate::ui::find_bar::FindBar;
 use crate::ui::more_options_popover::MoreOptionsPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
 use crate::ui::side_panel::{SidePanel, apply_theme};
@@ -535,6 +536,58 @@ button.more-options-quick-btn:active {
     transform: scale(0.94) translateY(-4px);
     transition: transform 110ms cubic-bezier(0.4, 0.0, 1.0, 1.0);
 }
+.find-bar {
+    background-color: @window_bg_color;
+    border: 1px solid alpha(@window_fg_color, 0.16);
+    border-radius: 12px;
+    padding: 4px;
+    box-shadow: 0 6px 20px alpha(black, 0.28), 0 1px 4px alpha(black, 0.14);
+}
+.find-bar-entry,
+.find-bar-entry:focus-within {
+    background: none;
+    background-color: transparent;
+    box-shadow: none;
+    outline: none;
+    border: none;
+    border-radius: 8px;
+    padding: 2px 4px;
+    min-height: 26px;
+}
+.find-bar-count {
+    font-size: 0.84em;
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.68;
+    min-width: 32px;
+}
+.find-bar-count.no-matches {
+    color: @error_color;
+    opacity: 0.95;
+}
+.find-bar-sep {
+    opacity: 0.3;
+    margin-left: 2px;
+    margin-right: 2px;
+}
+.find-bar-btn {
+    padding: 3px;
+    min-width: 26px;
+    min-height: 26px;
+    border-radius: 8px;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+.find-bar-btn:hover {
+    background-color: alpha(@window_fg_color, 0.10);
+}
+.find-bar-btn:active {
+    background-color: alpha(@window_fg_color, 0.16);
+}
+.find-bar-btn:disabled {
+    opacity: 0.35;
+}
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
@@ -543,6 +596,9 @@ type ToggleCompactCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
 type OpenInspectorCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type FindInPageCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type FindQueryCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
+type FindActionCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 #[derive(Clone)]
 pub struct BrowserWindow {
@@ -567,6 +623,7 @@ pub struct BrowserWindow {
     downloads_popover: DownloadsPopover,
     more_options_btn: Button,
     more_options_popover: MoreOptionsPopover,
+    find_bar: FindBar,
     url_entry: Entry,
     url_overlay: Overlay,
     zoom_btn: Button,
@@ -726,15 +783,65 @@ impl BrowserWindow {
         let toggle_compact_cb: ToggleCompactCallback = Rc::new(RefCell::new(None));
         let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
         let open_inspector_cb: OpenInspectorCallback = Rc::new(RefCell::new(None));
+        let find_in_page_cb: FindInPageCallback = Rc::new(RefCell::new(None));
+        let find_query_cb: FindQueryCallback = Rc::new(RefCell::new(None));
+        let find_next_cb: FindActionCallback = Rc::new(RefCell::new(None));
+        let find_prev_cb: FindActionCallback = Rc::new(RefCell::new(None));
+        let find_close_cb: FindActionCallback = Rc::new(RefCell::new(None));
 
-        let more_options_popover = MoreOptionsPopover::new({
-            let open_inspector_cb = open_inspector_cb.clone();
-            Rc::new(move || {
-                if let Some(cb) = open_inspector_cb.borrow().as_ref() {
-                    cb();
-                }
-            })
-        });
+        let more_options_popover = MoreOptionsPopover::new(
+            {
+                let open_inspector_cb = open_inspector_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = open_inspector_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let find_in_page_cb = find_in_page_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = find_in_page_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+        );
+
+        let find_bar = FindBar::new(
+            {
+                let find_query_cb = find_query_cb.clone();
+                Rc::new(move |query| {
+                    if let Some(cb) = find_query_cb.borrow().as_ref() {
+                        cb(query);
+                    }
+                })
+            },
+            {
+                let find_next_cb = find_next_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = find_next_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let find_prev_cb = find_prev_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = find_prev_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let find_close_cb = find_close_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = find_close_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+        );
 
         let downloads_popover = DownloadsPopover::new(download_manager.clone(), {
             let open_url_cb = open_url_cb.clone();
@@ -786,11 +893,17 @@ impl BrowserWindow {
             },
         );
 
+        let content_overlay = Overlay::new();
+        content_overlay.set_hexpand(true);
+        content_overlay.set_vexpand(true);
+        content_overlay.set_child(Some(&stack));
+        content_overlay.add_overlay(&find_bar.revealer);
+
         let content_row = GtkBox::new(Orientation::Horizontal, 0);
         content_row.set_hexpand(true);
         content_row.set_vexpand(true);
         content_row.append(&tab_sidebar.root);
-        content_row.append(&stack);
+        content_row.append(&content_overlay);
         content_row.append(&side_panel.revealer);
 
         // Full-width top bar revealed when hovering the top 8px of the chrome;
@@ -987,6 +1100,7 @@ impl BrowserWindow {
             downloads_popover,
             more_options_btn,
             more_options_popover,
+            find_bar,
             url_entry,
             url_overlay,
             zoom_btn,
@@ -1032,6 +1146,36 @@ impl BrowserWindow {
             let b = browser.clone();
             *open_inspector_cb.borrow_mut() = Some(Rc::new(move || {
                 b.with_active_tab(|t| t.open_inspector());
+            }));
+        }
+        {
+            let b = browser.clone();
+            *find_in_page_cb.borrow_mut() = Some(Rc::new(move || {
+                b.open_find_bar();
+            }));
+        }
+        {
+            let b = browser.clone();
+            *find_query_cb.borrow_mut() = Some(Rc::new(move |query| {
+                b.update_find_query(query);
+            }));
+        }
+        {
+            let b = browser.clone();
+            *find_next_cb.borrow_mut() = Some(Rc::new(move || {
+                b.with_active_tab(|t| t.find_next());
+            }));
+        }
+        {
+            let b = browser.clone();
+            *find_prev_cb.borrow_mut() = Some(Rc::new(move || {
+                b.with_active_tab(|t| t.find_previous());
+            }));
+        }
+        {
+            let b = browser.clone();
+            *find_close_cb.borrow_mut() = Some(Rc::new(move || {
+                b.close_find_bar();
             }));
         }
 
@@ -1536,6 +1680,10 @@ impl BrowserWindow {
         }
         {
             let b = self.clone();
+            add_action("find", Rc::new(move || b.open_find_bar()));
+        }
+        {
+            let b = self.clone();
             add_action(
                 "toggle-tab-sidebar",
                 Rc::new(move || b.toggle_compact_sidebar()),
@@ -1655,6 +1803,14 @@ impl BrowserWindow {
                             }
                             b.set_fullscreen_chrome(false);
                         }
+                    }
+                })
+            },
+            on_find_state_changed: {
+                let b = self.clone();
+                Rc::new(move |tab_id, state| {
+                    if b.active_tab_id.get() == Some(tab_id) {
+                        b.sync_find_bar_state(state);
                     }
                 })
             },
@@ -1798,6 +1954,14 @@ impl BrowserWindow {
         }
         drop(tabs);
         self.sync_chrome_to_active_tab();
+        if self.find_bar.is_open() {
+            let query = self.find_bar.query();
+            if query.is_empty() {
+                self.find_bar.set_match_state(0, 0, false, false);
+            } else {
+                self.with_active_tab(|t| t.find_text(&query));
+            }
+        }
     }
 
     fn close_tab(&self, id: u64) {
@@ -1837,6 +2001,42 @@ impl BrowserWindow {
         if let Some(tab) = tabs.iter().find(|t| t.id == active_id) {
             f(tab);
         }
+    }
+
+    fn open_find_bar(&self) {
+        self.autocomplete.hide();
+        self.find_bar.open();
+        let query = self.find_bar.query();
+        if !query.is_empty() {
+            self.with_active_tab(|t| t.find_text(&query));
+        }
+    }
+
+    fn close_find_bar(&self) {
+        self.find_bar.close();
+        for tab in self.tabs.borrow().iter() {
+            tab.clear_find();
+        }
+        self.with_active_tab(|t| {
+            t.content_stack.grab_focus();
+        });
+    }
+
+    fn update_find_query(&self, query: &str) {
+        if query.is_empty() {
+            for tab in self.tabs.borrow().iter() {
+                tab.clear_find();
+            }
+            self.find_bar.set_match_state(0, 0, false, false);
+            return;
+        }
+        self.with_active_tab(|t| t.find_text(query));
+    }
+
+    fn sync_find_bar_state(&self, state: FindState) {
+        let has_query = !self.find_bar.query().is_empty();
+        self.find_bar
+            .set_match_state(state.current, state.total, has_query, state.capped);
     }
 
     fn sync_chrome_to_active_tab(&self) {

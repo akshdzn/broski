@@ -9,8 +9,8 @@ use gtk4::{
 };
 use webkit6::prelude::*;
 use webkit6::{
-    LoadEvent, NavigationAction, NavigationPolicyDecision, NavigationType, PolicyDecisionType,
-    Settings as WebKitSettings, WebView,
+    FindOptions, LoadEvent, NavigationAction, NavigationPolicyDecision, NavigationType,
+    PolicyDecisionType, Settings as WebKitSettings, WebView,
 };
 
 use crate::browser::downloads::DownloadManager;
@@ -22,6 +22,270 @@ pub type CreateWebViewCallback =
     Rc<dyn Fn(&WebView, &NavigationAction) -> Option<gtk4::Widget>>;
 
 pub const DEFAULT_ZOOM_LEVEL: f64 = 1.0;
+pub const MAX_FIND_MATCHES: u32 = 1000;
+
+const FIND_HIGHLIGHT_SCRIPT: &str = r#"
+(() => {
+    if (window.__broskiFind) return true;
+
+    const OVERLAY_ID = '__broski-find-overlay';
+    const MAX_MATCHES = 1000;
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'SVG', 'TITLE']);
+
+    let overlay = null;
+    let ranges = [];
+    let activeIndex = -1;
+    let capped = false;
+    let rafId = 0;
+    let listenersAttached = false;
+
+    function ensureOverlay() {
+        if (!overlay || !overlay.isConnected) {
+            overlay = document.getElementById(OVERLAY_ID);
+            if (!overlay) {
+                overlay = document.createElement('div');
+                overlay.id = OVERLAY_ID;
+                overlay.setAttribute('aria-hidden', 'true');
+                overlay.style.cssText = [
+                    'position: fixed',
+                    'inset: 0',
+                    'width: 100%',
+                    'height: 100%',
+                    'pointer-events: none',
+                    'z-index: 2147483647',
+                    'overflow: hidden',
+                ].join(';');
+                document.documentElement.appendChild(overlay);
+            }
+        }
+        return overlay;
+    }
+
+    function scheduleRender() {
+        if (rafId || ranges.length === 0) return;
+        rafId = requestAnimationFrame(() => {
+            rafId = 0;
+            render();
+        });
+    }
+
+    function attachListeners() {
+        if (listenersAttached) return;
+        window.addEventListener('scroll', scheduleRender, { capture: true, passive: true });
+        window.addEventListener('resize', scheduleRender, { passive: true });
+        listenersAttached = true;
+    }
+
+    function detachListeners() {
+        if (!listenersAttached) return;
+        window.removeEventListener('scroll', scheduleRender, { capture: true });
+        window.removeEventListener('resize', scheduleRender);
+        listenersAttached = false;
+    }
+
+    function render() {
+        if (!ranges.length) {
+            if (overlay) overlay.textContent = '';
+            return;
+        }
+        const host = ensureOverlay();
+        const frag = document.createDocumentFragment();
+        const vh = window.innerHeight || document.documentElement.clientHeight;
+        const vw = window.innerWidth || document.documentElement.clientWidth;
+        const margin = 120;
+
+        for (let i = 0; i < ranges.length; i++) {
+            const isActive = i === activeIndex;
+            let clientRects;
+            try {
+                clientRects = ranges[i].getClientRects();
+            } catch (_) {
+                continue;
+            }
+            for (let j = 0; j < clientRects.length; j++) {
+                const r = clientRects[j];
+                if (r.width === 0 || r.height === 0) continue;
+                if (
+                    r.bottom < -margin ||
+                    r.top > vh + margin ||
+                    r.right < -margin ||
+                    r.left > vw + margin
+                ) {
+                    continue;
+                }
+                const box = document.createElement('div');
+                if (isActive) {
+                    const padX = 4;
+                    const padY = 2;
+                    box.style.cssText = [
+                        'position: fixed',
+                        `left: ${r.left - padX}px`,
+                        `top: ${r.top - padY}px`,
+                        `width: ${r.width + padX * 2}px`,
+                        `height: ${r.height + padY * 2}px`,
+                        'border-radius: 4px',
+                        'background: rgba(255, 149, 0, 0.36)',
+                        'box-shadow: 0 0 0 2px rgba(255, 149, 0, 0.92), 0 2px 8px rgba(0, 0, 0, 0.22)',
+                        'pointer-events: none',
+                        'box-sizing: border-box',
+                    ].join(';');
+                } else {
+                    const padX = 1;
+                    const padY = 0;
+                    box.style.cssText = [
+                        'position: fixed',
+                        `left: ${r.left - padX}px`,
+                        `top: ${r.top - padY}px`,
+                        `width: ${r.width + padX * 2}px`,
+                        `height: ${r.height + padY * 2}px`,
+                        'border-radius: 4px',
+                        'background: rgba(255, 224, 66, 0.34)',
+                        'pointer-events: none',
+                        'box-sizing: border-box',
+                    ].join(';');
+                }
+                frag.appendChild(box);
+            }
+        }
+        host.textContent = '';
+        host.appendChild(frag);
+    }
+
+    function scrollToActive() {
+        if (activeIndex < 0 || activeIndex >= ranges.length) return;
+        const range = ranges[activeIndex];
+        const rect = range.getBoundingClientRect();
+        const vh = window.innerHeight || document.documentElement.clientHeight;
+        const comfortTop = vh * 0.12;
+        const comfortBottom = vh * 0.88;
+        if (rect.top < comfortTop || rect.bottom > comfortBottom) {
+            const container = range.startContainer;
+            const el = container.nodeType === Node.ELEMENT_NODE ? container : container.parentElement;
+            if (el && el.scrollIntoView) {
+                el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            }
+        }
+    }
+
+    function isNodeVisible(node) {
+        const el = node.parentElement;
+        if (!el) return false;
+        if (overlay && overlay.contains(el)) return false;
+        let cur = el;
+        while (cur && cur.nodeType === Node.ELEMENT_NODE) {
+            if (SKIP_TAGS.has(cur.tagName)) return false;
+            const style = window.getComputedStyle(cur);
+            if (style.display === 'none' || style.visibility === 'hidden') return false;
+            cur = cur.parentElement;
+        }
+        return true;
+    }
+
+    function stateJson() {
+        return JSON.stringify({
+            current: ranges.length === 0 ? 0 : activeIndex + 1,
+            total: ranges.length,
+            capped,
+        });
+    }
+
+    function clear() {
+        if (rafId) {
+            cancelAnimationFrame(rafId);
+            rafId = 0;
+        }
+        ranges = [];
+        activeIndex = -1;
+        capped = false;
+        detachListeners();
+        if (overlay && overlay.parentNode) {
+            overlay.parentNode.removeChild(overlay);
+        }
+        overlay = null;
+        return stateJson();
+    }
+
+    function search(query) {
+        clear();
+        if (!query || !document.body) return stateJson();
+
+        const lowerQuery = query.toLowerCase();
+        const qLen = lowerQuery.length;
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+
+        let node;
+        while ((node = walker.nextNode())) {
+            const raw = node.nodeValue;
+            if (!raw || raw.length < qLen) continue;
+            const lower = raw.toLowerCase();
+            let pos = lower.indexOf(lowerQuery);
+            if (pos === -1) continue;
+            if (!isNodeVisible(node)) continue;
+
+            while (pos !== -1) {
+                if (ranges.length >= MAX_MATCHES) {
+                    capped = true;
+                    break;
+                }
+                const range = document.createRange();
+                range.setStart(node, pos);
+                range.setEnd(node, pos + qLen);
+                const rects = range.getClientRects();
+                let hasVisibleRect = false;
+                for (let k = 0; k < rects.length; k++) {
+                    if (rects[k].width > 0 && rects[k].height > 0) {
+                        hasVisibleRect = true;
+                        break;
+                    }
+                }
+                if (hasVisibleRect) {
+                    ranges.push(range);
+                }
+                pos = lower.indexOf(lowerQuery, pos + qLen);
+            }
+            if (capped) break;
+        }
+
+        if (ranges.length > 0) {
+            activeIndex = 0;
+            attachListeners();
+            scrollToActive();
+            render();
+            scheduleRender();
+        }
+        return stateJson();
+    }
+
+    function step(delta) {
+        if (ranges.length === 0) return stateJson();
+        activeIndex = (activeIndex + delta + ranges.length) % ranges.length;
+        scrollToActive();
+        render();
+        scheduleRender();
+        return stateJson();
+    }
+
+    window.__broskiFind = { search, step, clear };
+    return true;
+})();
+"#;
+
+/// Current match position and total count for find-in-page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FindState {
+    pub current: u32,
+    pub total: u32,
+    pub capped: bool,
+}
+
+fn parse_find_state_json(raw: &str) -> Option<FindState> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    Some(FindState {
+        current: val.get("current")?.as_u64()? as u32,
+        total: val.get("total")?.as_u64()? as u32,
+        capped: val.get("capped").and_then(|v| v.as_bool()).unwrap_or(false),
+    })
+}
 
 const ZOOM_LEVELS: &[f64] = &[
     0.25, 0.33, 0.50, 0.67, 0.75, 0.80, 0.90, 1.00, 1.10, 1.25, 1.50, 1.75, 2.00, 2.50, 3.00,
@@ -216,6 +480,7 @@ pub struct TabCallbacks {
     pub on_open_new_tab: Rc<dyn Fn(&str)>,
     pub on_create_web_view: CreateWebViewCallback,
     pub on_fullscreen_changed: Rc<dyn Fn(u64, bool)>,
+    pub on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
 }
 
 /// Represents one browser tab: its `content_stack` (`WebView` + native `broski://` pages),
@@ -233,7 +498,10 @@ pub struct BrowserTab {
     download_manager: DownloadManager,
     internal_url: Rc<RefCell<Option<String>>>,
     downloads_page: Rc<RefCell<Option<DownloadsPage>>>,
+    find_state: Rc<Cell<FindState>>,
+    find_query: Rc<RefCell<String>>,
     on_state_changed: Rc<dyn Fn(u64)>,
+    on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
 }
 
 impl BrowserTab {
@@ -283,6 +551,8 @@ impl BrowserTab {
 
         let internal_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let downloads_page: Rc<RefCell<Option<DownloadsPage>>> = Rc::new(RefCell::new(None));
+        let find_state = Rc::new(Cell::new(FindState::default()));
+        let find_query = Rc::new(RefCell::new(String::new()));
 
         // Tab header widget: [ Select Button (Icon + Label) | Close Button | Separator ]
         let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
@@ -559,6 +829,41 @@ impl BrowserTab {
             });
         }
 
+        // Track find-in-page results from WebKit's FindController.
+        if let Some(fc) = web_view.find_controller() {
+            {
+                let find_state = find_state.clone();
+                let on_find_state_changed = callbacks.on_find_state_changed.clone();
+                fc.connect_found_text(move |_, match_count| {
+                    let capped = match_count == u32::MAX;
+                    let total = if capped {
+                        MAX_FIND_MATCHES
+                    } else {
+                        match_count
+                    };
+                    let mut st = find_state.get();
+                    st.total = total;
+                    st.capped = capped;
+                    if total == 0 {
+                        st.current = 0;
+                    } else if st.current == 0 || st.current > total {
+                        st.current = 1;
+                    }
+                    find_state.set(st);
+                    on_find_state_changed(id, st);
+                });
+            }
+            {
+                let find_state = find_state.clone();
+                let on_find_state_changed = callbacks.on_find_state_changed.clone();
+                fc.connect_failed_to_find_text(move |_| {
+                    let st = FindState::default();
+                    find_state.set(st);
+                    on_find_state_changed(id, st);
+                });
+            }
+        }
+
         // Sync initial title/favicon when adopting an already-initialized WebView.
         if let Some(title) = web_view
             .title()
@@ -592,7 +897,10 @@ impl BrowserTab {
             download_manager: download_manager.clone(),
             internal_url,
             downloads_page,
+            find_state,
+            find_query,
             on_state_changed: callbacks.on_state_changed,
+            on_find_state_changed: callbacks.on_find_state_changed,
         }
     }
 
@@ -757,6 +1065,123 @@ impl BrowserTab {
         if let Some(inspector) = self.web_view.inspector() {
             inspector.show();
         }
+    }
+
+    pub fn find_text(&self, query: &str) {
+        *self.find_query.borrow_mut() = query.to_string();
+        if query.is_empty() || self.is_internal_page() {
+            self.clear_find_highlights();
+            return;
+        }
+        self.find_state.set(FindState::default());
+
+        if self.js_find_enabled() {
+            let Ok(encoded_query) = serde_json::to_string(query) else {
+                return;
+            };
+            let script = format!(
+                "{FIND_HIGHLIGHT_SCRIPT}\nwindow.__broskiFind.search({encoded_query});"
+            );
+            self.eval_find_script(&script);
+        } else if let Some(fc) = self.web_view.find_controller() {
+            let options = (FindOptions::CASE_INSENSITIVE | FindOptions::WRAP_AROUND).bits();
+            fc.search(query, options, MAX_FIND_MATCHES);
+        }
+    }
+
+    pub fn find_next(&self) {
+        self.find_step(1);
+    }
+
+    pub fn find_previous(&self) {
+        self.find_step(-1);
+    }
+
+    fn find_step(&self, delta: i32) {
+        if self.is_internal_page() {
+            return;
+        }
+        let query = self.find_query.borrow().clone();
+        if query.is_empty() {
+            return;
+        }
+        let mut st = self.find_state.get();
+        if st.total == 0 {
+            self.find_text(&query);
+            return;
+        }
+
+        if self.js_find_enabled() {
+            let script = format!(
+                "{FIND_HIGHLIGHT_SCRIPT}\nwindow.__broskiFind.step({delta});"
+            );
+            self.eval_find_script(&script);
+        } else {
+            st.current = if delta >= 0 {
+                (st.current % st.total) + 1
+            } else if st.current <= 1 {
+                st.total
+            } else {
+                st.current - 1
+            };
+            self.find_state.set(st);
+            (self.on_find_state_changed)(self.id, st);
+            if let Some(fc) = self.web_view.find_controller() {
+                if delta >= 0 {
+                    fc.search_next();
+                } else {
+                    fc.search_previous();
+                }
+            }
+        }
+    }
+
+    pub fn clear_find(&self) {
+        self.find_query.borrow_mut().clear();
+        self.clear_find_highlights();
+    }
+
+    fn clear_find_highlights(&self) {
+        let st = FindState::default();
+        self.find_state.set(st);
+        if self.js_find_enabled() {
+            self.web_view.evaluate_javascript(
+                "window.__broskiFind && window.__broskiFind.clear();",
+                None,
+                None,
+                gio::Cancellable::NONE,
+                |_| {},
+            );
+        }
+        if let Some(fc) = self.web_view.find_controller() {
+            fc.search_finish();
+        }
+        (self.on_find_state_changed)(self.id, st);
+    }
+
+    fn js_find_enabled(&self) -> bool {
+        webkit6::prelude::WebViewExt::settings(&self.web_view)
+            .is_some_and(|s| s.enables_javascript())
+    }
+
+    fn eval_find_script(&self, script: &str) {
+        let find_state = self.find_state.clone();
+        let on_find_state_changed = self.on_find_state_changed.clone();
+        let id = self.id;
+        self.web_view.evaluate_javascript(
+            script,
+            None,
+            None,
+            gio::Cancellable::NONE,
+            move |eval_res| {
+                let st = eval_res
+                    .ok()
+                    .and_then(|val| parse_find_state_json(&val.to_str()))
+                    .unwrap_or_default();
+                find_state.set(st);
+                on_find_state_changed(id, st);
+            },
+        );
     }
 
     pub fn set_active_style(&self, active: bool) {

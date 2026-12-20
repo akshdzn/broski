@@ -24,7 +24,7 @@ pub struct MoreOptionsPopover {
 }
 
 impl MoreOptionsPopover {
-    pub fn new(on_open_inspector: Rc<dyn Fn()>) -> Self {
+    pub fn new(on_open_inspector: Rc<dyn Fn()>, on_find_in_page: Rc<dyn Fn()>) -> Self {
         let root = GtkBox::new(Orientation::Vertical, 10);
         root.set_size_request(POPOVER_WIDTH, -1);
         root.add_css_class("more-options-popover-body");
@@ -52,9 +52,17 @@ impl MoreOptionsPopover {
             btn.set_tooltip_text(Some(tooltip));
             btn.add_css_class("more-options-quick-btn");
             let animator = animator.clone();
-            btn.connect_clicked(move |_| {
-                animator.popdown();
-            });
+            if icon_name == "edit-find-symbolic" {
+                let on_find_in_page = on_find_in_page.clone();
+                btn.connect_clicked(move |_| {
+                    let on_find_in_page = on_find_in_page.clone();
+                    animator.popdown_then(move || on_find_in_page());
+                });
+            } else {
+                btn.connect_clicked(move |_| {
+                    animator.popdown();
+                });
+            }
             quick_row.append(&btn);
         }
         root.append(&quick_row);
