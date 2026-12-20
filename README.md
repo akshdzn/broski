@@ -7,6 +7,8 @@ lightweight linux browser. WIP
 - [ ] custom start screen
 - [ ] profiles
 - [ ] memory saver
+- [ ] folders
+- [ ] pinned tabs
 
 ### Basic Browser Functionality
 
