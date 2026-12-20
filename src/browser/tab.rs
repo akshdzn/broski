@@ -496,10 +496,14 @@ pub struct BrowserTab {
     title_label: Label,
     close_btn: Button,
     download_manager: DownloadManager,
+    is_private: bool,
     internal_url: Rc<RefCell<Option<String>>>,
     downloads_page: Rc<RefCell<Option<DownloadsPage>>>,
     find_state: Rc<Cell<FindState>>,
     find_query: Rc<RefCell<String>>,
+    scroll_x: Rc<Cell<f64>>,
+    scroll_y: Rc<Cell<f64>>,
+    pending_scroll: Rc<Cell<Option<(f64, f64)>>>,
     on_state_changed: Rc<dyn Fn(u64)>,
     on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
 }
@@ -508,17 +512,22 @@ impl BrowserTab {
     pub fn new(
         id: u64,
         webkit_settings: &WebKitSettings,
+        network_session: Option<&webkit6::NetworkSession>,
         db: Database,
         download_manager: &DownloadManager,
         initial_uri: &str,
+        is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
-        let web_view = WebView::builder()
+        let mut builder = WebView::builder()
             .settings(webkit_settings)
             .hexpand(true)
-            .vexpand(true)
-            .build();
-        let tab = Self::with_web_view(id, web_view, db, download_manager, callbacks);
+            .vexpand(true);
+        if let Some(session) = network_session {
+            builder = builder.network_session(session);
+        }
+        let web_view = builder.build();
+        let tab = Self::with_web_view(id, web_view, db, download_manager, is_private, callbacks);
         tab.load_uri(initial_uri);
         tab
     }
@@ -528,11 +537,12 @@ impl BrowserTab {
         web_view: WebView,
         db: Database,
         download_manager: &DownloadManager,
+        is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
         web_view.set_hexpand(true);
         web_view.set_vexpand(true);
-        Self::with_web_view(id, web_view, db, download_manager, callbacks)
+        Self::with_web_view(id, web_view, db, download_manager, is_private, callbacks)
     }
 
     fn with_web_view(
@@ -540,6 +550,7 @@ impl BrowserTab {
         web_view: WebView,
         db: Database,
         download_manager: &DownloadManager,
+        is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
         let stack_name = format!("tab-{id}");
@@ -553,6 +564,25 @@ impl BrowserTab {
         let downloads_page: Rc<RefCell<Option<DownloadsPage>>> = Rc::new(RefCell::new(None));
         let find_state = Rc::new(Cell::new(FindState::default()));
         let find_query = Rc::new(RefCell::new(String::new()));
+        let scroll_x = Rc::new(Cell::new(0.0_f64));
+        let scroll_y = Rc::new(Cell::new(0.0_f64));
+        let pending_scroll: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+
+        if let Some(ucm) = web_view.user_content_manager() {
+            let sx = scroll_x.clone();
+            let sy = scroll_y.clone();
+            ucm.connect_script_message_received(Some("broskiScroll"), move |_, val| {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val.to_str()) {
+                    if let Some(x) = parsed.get("x").and_then(|v| v.as_f64()) {
+                        sx.set(x.max(0.0));
+                    }
+                    if let Some(y) = parsed.get("y").and_then(|v| v.as_f64()) {
+                        sy.set(y.max(0.0));
+                    }
+                }
+            });
+            ucm.register_script_message_handler("broskiScroll", None);
+        }
 
         // Tab header widget: [ Select Button (Icon + Label) | Close Button | Separator ]
         let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
@@ -645,7 +675,8 @@ impl BrowserTab {
                 });
                 title_label.set_text(&display_title);
                 tab_widget.set_tooltip_text(Some(&display_title));
-                if let Some(visit_id) = last_visit_id.get()
+                if !is_private
+                    && let Some(visit_id) = last_visit_id.get()
                     && let Some(t) = real_title
                     && let Err(err) = db.update_visit_title(visit_id, &t)
                 {
@@ -668,14 +699,16 @@ impl BrowserTab {
                 let current_origin = favicon::origin_of(&current_uri).unwrap_or_default();
 
                 if let Some(texture) = wv.favicon() {
-                    favicon::cache_favicon(&current_uri, &texture);
+                    if !is_private {
+                        favicon::cache_favicon(&current_uri, &texture);
+                    }
                     *last_favicon_origin.borrow_mut() = current_origin;
                     icon_image.set_paintable(Some(&texture));
                 } else if current_origin.is_empty()
                     || current_origin != *last_favicon_origin.borrow()
                 {
                     *last_favicon_origin.borrow_mut() = String::new();
-                    if let Some(cached) = favicon::cached_favicon(&current_uri) {
+                    if !is_private && let Some(cached) = favicon::cached_favicon(&current_uri) {
                         icon_image.set_paintable(Some(&cached));
                     } else {
                         icon_image.set_icon_name(Some("web-browser-symbolic"));
@@ -781,8 +814,17 @@ impl BrowserTab {
             let last_recorded_uri = last_recorded_uri.clone();
             let icon_image = icon_image.clone();
             let on_state_changed = callbacks.on_state_changed.clone();
+            let scroll_x = scroll_x.clone();
+            let scroll_y = scroll_y.clone();
+            let pending_scroll = pending_scroll.clone();
+            let internal_url = internal_url.clone();
             web_view.connect_load_changed(move |wv, event| {
-                if event == LoadEvent::Committed
+                if event == LoadEvent::Committed && pending_scroll.get().is_none() {
+                    scroll_x.set(0.0);
+                    scroll_y.set(0.0);
+                }
+                if !is_private
+                    && event == LoadEvent::Committed
                     && let Some(uri) = wv.uri()
                 {
                     let uri_str = uri.as_str();
@@ -800,13 +842,59 @@ impl BrowserTab {
                         }
                     }
                 } else if event == LoadEvent::Finished {
-                    if let Some(visit_id) = last_visit_id.get()
-                        && let Some(title) = wv.title().map(|t| t.to_string()).filter(|t| !t.is_empty())
-                        && let Err(err) = db.update_visit_title(visit_id, &title)
-                    {
-                        eprintln!("Failed to update history title: {err}");
+                    if !is_private {
+                        if let Some(visit_id) = last_visit_id.get()
+                            && let Some(title) =
+                                wv.title().map(|t| t.to_string()).filter(|t| !t.is_empty())
+                            && let Err(err) = db.update_visit_title(visit_id, &title)
+                        {
+                            eprintln!("Failed to update history title: {err}");
+                        }
+                        favicon::resolve_tab_favicon(wv, &icon_image);
+                    } else if let Some(texture) = wv.favicon() {
+                        icon_image.set_paintable(Some(&texture));
                     }
-                    favicon::resolve_tab_favicon(wv, &icon_image);
+                    if internal_url.borrow().is_none()
+                        && webkit6::prelude::WebViewExt::settings(wv)
+                            .is_some_and(|s| s.enables_javascript())
+                    {
+                        let restore_js = if let Some((px, py)) = pending_scroll.take() {
+                            scroll_x.set(px);
+                            scroll_y.set(py);
+                            if px > 0.0 || py > 0.0 {
+                                format!("window.scrollTo({px}, {py});\n")
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let tracker_js = format!(
+                            "{restore_js}(() => {{\
+                                if (window.__broskiScrollTracked) return;\
+                                window.__broskiScrollTracked = true;\
+                                let t = 0;\
+                                const report = () => {{\
+                                    try {{\
+                                        window.webkit.messageHandlers.broskiScroll.postMessage(\
+                                            JSON.stringify({{ x: window.scrollX || 0, y: window.scrollY || 0 }})\
+                                        );\
+                                    }} catch (_) {{}}\
+                                }};\
+                                window.addEventListener('scroll', () => {{\
+                                    if (t) return;\
+                                    t = setTimeout(() => {{ t = 0; report(); }}, 150);\
+                                }}, {{ capture: true, passive: true }});\
+                            }})();"
+                        );
+                        wv.evaluate_javascript(
+                            &tracker_js,
+                            None,
+                            None,
+                            gio::Cancellable::NONE,
+                            |_| {},
+                        );
+                    }
                 }
                 on_state_changed(id);
             });
@@ -895,10 +983,14 @@ impl BrowserTab {
             title_label,
             close_btn,
             download_manager: download_manager.clone(),
+            is_private,
             internal_url,
             downloads_page,
             find_state,
             find_query,
+            scroll_x,
+            scroll_y,
+            pending_scroll,
             on_state_changed: callbacks.on_state_changed,
             on_find_state_changed: callbacks.on_find_state_changed,
         }
@@ -940,7 +1032,8 @@ impl BrowserTab {
         self.tab_widget.set_tooltip_text(Some(&title));
         if let Some(texture) = self.web_view.favicon() {
             self.icon_image.set_paintable(Some(&texture));
-        } else if let Some(uri) = self.web_view.uri()
+        } else if !self.is_private
+            && let Some(uri) = self.web_view.uri()
             && let Some(cached) = favicon::cached_favicon(uri.as_str())
         {
             self.icon_image.set_paintable(Some(&cached));
@@ -1241,6 +1334,20 @@ impl BrowserTab {
 
     pub fn display_title(&self) -> String {
         self.title_label.text().to_string()
+    }
+
+    pub fn set_pending_scroll(&self, x: f64, y: f64) {
+        self.scroll_x.set(x.max(0.0));
+        self.scroll_y.set(y.max(0.0));
+        self.pending_scroll.set(Some((x.max(0.0), y.max(0.0))));
+    }
+
+    pub fn scroll_position(&self) -> (f64, f64) {
+        if self.is_internal_page() {
+            (0.0, 0.0)
+        } else {
+            (self.scroll_x.get(), self.scroll_y.get())
+        }
     }
 }
 

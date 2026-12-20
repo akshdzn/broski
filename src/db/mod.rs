@@ -9,7 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gtk4::glib;
 use rusqlite::{Connection, params};
 
-use models::{AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, TabLayoutMode, ThemeMode};
+use models::{
+    AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, SessionTab, TabLayoutMode, ThemeMode,
+};
 
 #[derive(Clone)]
 pub struct Database {
@@ -38,7 +40,6 @@ impl Database {
         Ok(db)
     }
 
-    #[cfg(test)]
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
         let db = Self {
@@ -80,6 +81,15 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_downloads_created_at
                 ON downloads_list(created_at DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS session_tabs (
+                id        INTEGER PRIMARY KEY AUTOINCREMENT,
+                url       TEXT NOT NULL,
+                scroll_x  REAL NOT NULL DEFAULT 0.0,
+                scroll_y  REAL NOT NULL DEFAULT 0.0,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                position  INTEGER NOT NULL
+            );
             ",
         )
     }
@@ -286,6 +296,7 @@ impl Database {
                 "enable_search_suggestions" => {
                     settings.enable_search_suggestions = value == "true"
                 }
+                "session_restore" => settings.session_restore = value == "true",
                 "window_width" => {
                     if let Ok(w) = value.parse::<i32>()
                         && w >= 320
@@ -336,6 +347,14 @@ impl Database {
             (
                 "enable_search_suggestions",
                 if settings.enable_search_suggestions {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            (
+                "session_restore",
+                if settings.session_restore {
                     "true"
                 } else {
                     "false"
@@ -490,6 +509,51 @@ impl Database {
         rows.collect()
     }
 
+    pub fn save_session_tabs(&self, tabs: &[SessionTab]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM session_tabs", [])?;
+        for (pos, tab) in tabs.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO session_tabs (url, scroll_x, scroll_y, is_active, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    tab.url,
+                    tab.scroll_x,
+                    tab.scroll_y,
+                    i32::from(tab.is_active),
+                    pos as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn load_session_tabs(&self) -> rusqlite::Result<Vec<SessionTab>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT url, scroll_x, scroll_y, is_active
+             FROM session_tabs
+             ORDER BY position ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(SessionTab {
+                url: row.get(0)?,
+                scroll_x: row.get(1)?,
+                scroll_y: row.get(2)?,
+                is_active: row.get::<_, i32>(3)? != 0,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn clear_session_tabs(&self) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        conn.execute("DELETE FROM session_tabs", [])?;
+        Ok(())
+    }
+
     pub fn has_downloads(&self) -> rusqlite::Result<bool> {
         let conn = self.conn.borrow();
         let count: i64 =
@@ -578,6 +642,7 @@ mod tests {
             enable_javascript: false,
             enable_developer_extras: true,
             enable_search_suggestions: false,
+            session_restore: true,
             window_width: 1440,
             window_height: 900,
             window_maximized: true,
@@ -705,5 +770,42 @@ mod tests {
         );
         db.clear_inactive_downloads().unwrap();
         assert!(!db.has_downloads().unwrap());
+    }
+
+    #[test]
+    fn session_tabs_roundtrip_and_clear() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.load_session_tabs().unwrap().is_empty());
+
+        let tabs = vec![
+            SessionTab {
+                url: "https://example.com".to_string(),
+                scroll_x: 0.0,
+                scroll_y: 420.5,
+                is_active: false,
+            },
+            SessionTab {
+                url: "https://rust-lang.org".to_string(),
+                scroll_x: 12.0,
+                scroll_y: 980.0,
+                is_active: true,
+            },
+        ];
+        db.save_session_tabs(&tabs).unwrap();
+        let loaded = db.load_session_tabs().unwrap();
+        assert_eq!(loaded, tabs);
+
+        // Overwriting replaces previous rows
+        let replacement = vec![SessionTab {
+            url: "https://duckduckgo.com".to_string(),
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            is_active: true,
+        }];
+        db.save_session_tabs(&replacement).unwrap();
+        assert_eq!(db.load_session_tabs().unwrap(), replacement);
+
+        db.clear_session_tabs().unwrap();
+        assert!(db.load_session_tabs().unwrap().is_empty());
     }
 }

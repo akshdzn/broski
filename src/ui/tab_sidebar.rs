@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, GestureDrag, Image, Label, Orientation, Overflow, PolicyType,
-    ScrolledWindow, WindowHandle, glib,
+    Align, Box as GtkBox, Button, GestureClick, GestureDrag, Image, Label, Orientation, Overflow,
+    PolicyType, Popover, PositionType, ScrolledWindow, WindowHandle, gdk, glib,
 };
 
 const DEFAULT_SIDEBAR_WIDTH: i32 = 240;
@@ -13,6 +13,62 @@ const MIN_SIDEBAR_WIDTH: i32 = 180;
 const MAX_SIDEBAR_WIDTH: i32 = 420;
 const COMPACT_SIDEBAR_WIDTH: i32 = 56;
 const ANIM_DURATION_MS: f64 = 220.0;
+
+/// Attaches a right-click context menu with "New Tab" and "New Private Tab" to a button.
+pub fn attach_new_tab_context_menu(
+    button: &Button,
+    on_new_tab: Rc<dyn Fn()>,
+    on_new_private_tab: Rc<dyn Fn()>,
+) {
+    let menu_box = GtkBox::new(Orientation::Vertical, 2);
+
+    let new_tab_item = Button::with_label("New Tab");
+    new_tab_item.set_has_frame(false);
+    new_tab_item.add_css_class("history-context-btn");
+    if let Some(child) = new_tab_item.child().and_downcast::<Label>() {
+        child.set_xalign(0.0);
+    }
+
+    let private_tab_item = Button::with_label("New Private Tab");
+    private_tab_item.set_has_frame(false);
+    private_tab_item.add_css_class("history-context-btn");
+    if let Some(child) = private_tab_item.child().and_downcast::<Label>() {
+        child.set_xalign(0.0);
+    }
+
+    menu_box.append(&new_tab_item);
+    menu_box.append(&private_tab_item);
+
+    let popover = Popover::new();
+    popover.set_has_arrow(true);
+    popover.set_autohide(true);
+    popover.set_position(PositionType::Bottom);
+    popover.add_css_class("history-context-popover");
+    popover.set_child(Some(&menu_box));
+    popover.set_parent(button);
+
+    {
+        let popover = popover.clone();
+        new_tab_item.connect_clicked(move |_| {
+            popover.popdown();
+            on_new_tab();
+        });
+    }
+    {
+        let popover = popover.clone();
+        private_tab_item.connect_clicked(move |_| {
+            popover.popdown();
+            on_new_private_tab();
+        });
+    }
+
+    let right_click = GestureClick::new();
+    right_click.set_button(gdk::BUTTON_SECONDARY);
+    right_click.connect_pressed(move |_, _, _, _| {
+        popover.popup();
+    });
+    button.add_controller(right_click);
+}
 
 /// Zen-style left vertical tab sidebar with integrated window controls, URL bar,
 /// scrollable tab list, compact icon-only mode, and right-edge resize handle.
@@ -41,6 +97,7 @@ impl TabSidebar {
     pub fn new(
         on_toggle_compact: Rc<dyn Fn()>,
         on_new_tab: Rc<dyn Fn()>,
+        on_new_private_tab: Rc<dyn Fn()>,
     ) -> Self {
         let compact = Rc::new(Cell::new(false));
         let expanded_width = Rc::new(Cell::new(DEFAULT_SIDEBAR_WIDTH));
@@ -98,7 +155,11 @@ impl TabSidebar {
         new_tab_btn.set_hexpand(true);
         new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
         new_tab_btn.add_css_class("new-tab-vertical-btn");
-        new_tab_btn.connect_clicked(move |_| on_new_tab());
+        {
+            let on_new_tab = on_new_tab.clone();
+            new_tab_btn.connect_clicked(move |_| on_new_tab());
+        }
+        attach_new_tab_context_menu(&new_tab_btn, on_new_tab, on_new_private_tab);
         container.append(&new_tab_btn);
 
         // Scrollable tab strip

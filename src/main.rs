@@ -16,6 +16,8 @@ fn main() -> glib::ExitCode {
     let app = Application::builder().application_id(APP_ID).build();
 
     app.set_accels_for_action("win.new-tab", &["<Ctrl>t"]);
+    app.set_accels_for_action("win.new-private-tab", &["<Ctrl><Shift>n"]);
+    app.set_accels_for_action("win.reopen-closed-tab", &["<Ctrl><Shift>t"]);
     app.set_accels_for_action("win.close-tab", &["<Ctrl>w"]);
     app.set_accels_for_action("win.focus-url", &["<Ctrl>l"]);
     app.set_accels_for_action("win.find", &["<Ctrl>f"]);
@@ -46,7 +48,7 @@ fn main() -> glib::ExitCode {
 
         let browser = BrowserWindow::new(app, db, settings);
         browser.present();
-        browser.open_homepage();
+        browser.open_initial_tabs();
     });
 
     app.run()

@@ -166,8 +166,133 @@ button.destructive-action.history-clear-btn,
 }
 ";
 
+const PRIVATE_CSS: &str = "
+window.private-window,
+window.private-window.background,
+window.private-window.csd,
+window.private-window headerbar,
+window.private-window .tab-strip-row,
+window.private-window .side-panel,
+window.private-window .tab-sidebar,
+window.private-window .top-window-controls,
+window.private-window .clear-data-dialog,
+window.private-window .downloads-page {
+    background-color: #181024;
+    background-image: none;
+    color: #f3efff;
+}
+
+window.private-window popover,
+window.private-window popover.background,
+window.private-window popover.menu {
+    background: transparent;
+}
+
+window.private-window popover > contents,
+window.private-window popover.background > contents,
+window.private-window popover.menu > contents,
+window.private-window .autocomplete-popover > contents,
+window.private-window .downloads-popover > contents,
+window.private-window .more-options-popover > contents,
+window.private-window .history-context-popover > contents {
+    background-color: #211633;
+    background-image: none;
+    color: #f3efff;
+    border: 1px solid alpha(#c4b5fd, 0.16);
+    box-shadow: 0 6px 20px alpha(black, 0.65);
+}
+
+window.private-window popover > arrow,
+window.private-window popover.background > arrow,
+window.private-window popover.menu > arrow {
+    background-color: #211633;
+    border: 1px solid alpha(#c4b5fd, 0.16);
+}
+
+window.private-window .history-context-btn,
+window.private-window popover.menu modelbutton {
+    background-color: transparent;
+    background-image: none;
+    color: #f3efff;
+    border: none;
+    box-shadow: none;
+}
+
+window.private-window .history-context-btn:hover,
+window.private-window popover.menu modelbutton:hover,
+window.private-window popover.menu modelbutton:selected {
+    background-color: alpha(#c4b5fd, 0.12);
+}
+
+window.private-window .history-context-btn:active,
+window.private-window popover.menu modelbutton:active {
+    background-color: alpha(#c4b5fd, 0.18);
+}
+
+window.private-window entry {
+    background-color: alpha(#c4b5fd, 0.10);
+    color: #f3efff;
+}
+
+window.private-window entry placeholder {
+    color: alpha(#f3efff, 0.55);
+}
+
+window.private-window .browser-tab:hover,
+window.private-window .browser-tab.vertical-tab:hover,
+window.private-window .new-tab-vertical-btn:hover,
+window.private-window .tab-sidebar button:hover {
+    background-color: alpha(#c4b5fd, 0.10);
+}
+
+window.private-window .browser-tab.active-tab,
+window.private-window .browser-tab.vertical-tab.active-tab {
+    background-color: alpha(#c4b5fd, 0.18);
+}
+
+window.private-window .find-bar {
+    background-color: #211633;
+    border: 1px solid alpha(#c4b5fd, 0.20);
+    color: #f3efff;
+}
+
+window.private-window .private-history-empty-icon {
+    opacity: 0.65;
+    color: #c4b5fd;
+}
+
+window.private-window .private-history-empty-label {
+    opacity: 0.80;
+    font-size: 0.92em;
+    color: #f3efff;
+}
+
+window.private-window .history-list-fade {
+    background-image: linear-gradient(to top, #181024 0%, alpha(#181024, 0.0) 100%);
+}
+";
+
 thread_local! {
     static DARK_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+    static PRIVATE_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+}
+
+pub fn ensure_private_css_installed() {
+    PRIVATE_CSS_PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let p = CssProvider::new();
+            p.load_from_string(PRIVATE_CSS);
+            if let Some(display) = gdk::Display::default() {
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &p,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+                );
+            }
+            *slot = Some(p);
+        }
+    });
 }
 
 fn is_system_dark(gtk_settings: &gtk4::Settings) -> bool {
@@ -235,6 +360,7 @@ impl SidePanel {
         db: Database,
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
+        is_private: bool,
         on_open_url: Rc<dyn Fn(&str)>,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
     ) -> Self {
@@ -316,7 +442,11 @@ impl SidePanel {
         }
 
         // --- History Page ---
-        let (history_page, refresh_history) = Self::build_history_page(db.clone(), on_open_url);
+        let (history_page, refresh_history): (GtkBox, Rc<dyn Fn()>) = if is_private {
+            (Self::build_private_history_page(), Rc::new(|| {}))
+        } else {
+            Self::build_history_page(db.clone(), on_open_url)
+        };
         stack.add_titled(&history_page, Some("history"), "History");
 
         // --- Settings Page ---
@@ -368,6 +498,30 @@ impl SidePanel {
             self.revealer.set_visible(true);
             self.revealer.set_reveal_child(true);
         }
+    }
+
+    fn build_private_history_page() -> GtkBox {
+        let root = GtkBox::new(Orientation::Vertical, 12);
+        root.set_halign(Align::Center);
+        root.set_valign(Align::Center);
+        root.set_vexpand(true);
+        root.set_margin_start(16);
+        root.set_margin_end(16);
+
+        let icon = Image::from_icon_name("document-open-recent-symbolic");
+        icon.set_pixel_size(40);
+        icon.set_halign(Align::Center);
+        icon.add_css_class("private-history-empty-icon");
+
+        let label = Label::new(Some("History isn't recorded in private tabs"));
+        label.set_wrap(true);
+        label.set_justify(gtk4::Justification::Center);
+        label.set_halign(Align::Center);
+        label.add_css_class("private-history-empty-label");
+
+        root.append(&icon);
+        root.append(&label);
+        root
     }
 
     fn build_history_page(
@@ -919,12 +1073,21 @@ impl SidePanel {
         suggestions_switch.set_active(snapshot.enable_search_suggestions);
         suggestions_switch.set_halign(Align::End);
 
+        let session_label = Label::new(Some("Session Restore"));
+        session_label.set_halign(Align::Start);
+        session_label.set_hexpand(true);
+        let session_switch = Switch::new();
+        session_switch.set_active(snapshot.session_restore);
+        session_switch.set_halign(Align::End);
+
         grid.attach(&js_label, 0, 0, 1, 1);
         grid.attach(&js_switch, 1, 0, 1, 1);
         grid.attach(&dev_label, 0, 1, 1, 1);
         grid.attach(&dev_switch, 1, 1, 1, 1);
         grid.attach(&suggestions_label, 0, 2, 1, 1);
         grid.attach(&suggestions_switch, 1, 2, 1, 1);
+        grid.attach(&session_label, 0, 3, 1, 1);
+        grid.attach(&session_switch, 1, 3, 1, 1);
 
         root.append(&home_label);
         root.append(&home_dropdown);
@@ -944,6 +1107,7 @@ impl SidePanel {
             let js_switch = js_switch.clone();
             let dev_switch = dev_switch.clone();
             let suggestions_switch = suggestions_switch.clone();
+            let session_switch = session_switch.clone();
             Rc::new(move || {
                 let h_idx = home_dropdown.selected() as usize;
                 let s_idx = search_dropdown.selected() as usize;
@@ -975,6 +1139,7 @@ impl SidePanel {
                     enable_javascript: js_switch.is_active(),
                     enable_developer_extras: dev_switch.is_active(),
                     enable_search_suggestions: suggestions_switch.is_active(),
+                    session_restore: session_switch.is_active(),
                     ..prev
                 };
 
@@ -1018,8 +1183,12 @@ impl SidePanel {
             dev_switch.connect_active_notify(move |_| apply());
         }
         {
-            let apply = apply_and_save;
+            let apply = apply_and_save.clone();
             suggestions_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            session_switch.connect_active_notify(move |_| apply());
         }
 
         root

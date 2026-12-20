@@ -46,7 +46,24 @@ impl DownloadManager {
                 listeners: Vec::new(),
             })),
         };
-        manager.attach_to_default_session();
+        if let Some(session) = NetworkSession::default() {
+            manager.attach_to_session(&session);
+        }
+        manager
+    }
+
+    pub fn new_for_session(db: Database, session: &NetworkSession) -> Self {
+        let manager = Self {
+            inner: Rc::new(RefCell::new(DownloadManagerInner {
+                db,
+                active_webkit: HashMap::new(),
+                cancelled_ids: HashSet::new(),
+                failed_or_stopped: HashSet::new(),
+                open_when_done: HashSet::new(),
+                listeners: Vec::new(),
+            })),
+        };
+        manager.attach_to_session(session);
         manager
     }
 
@@ -77,10 +94,7 @@ impl DownloadManager {
         self.inner.borrow().open_when_done.contains(&id)
     }
 
-    fn attach_to_default_session(&self) {
-        let Some(session) = NetworkSession::default() else {
-            return;
-        };
+    fn attach_to_session(&self, session: &NetworkSession) {
         let dm = self.clone();
         session.connect_download_started(move |_, download| {
             dm.handle_webkit_download(download);

@@ -64,6 +64,7 @@ pub struct AppSettings {
     pub enable_javascript: bool,
     pub enable_developer_extras: bool,
     pub enable_search_suggestions: bool,
+    pub session_restore: bool,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -79,11 +80,20 @@ impl Default for AppSettings {
             enable_javascript: true,
             enable_developer_extras: false,
             enable_search_suggestions: true,
+            session_restore: false,
             window_width: 1200,
             window_height: 800,
             window_maximized: false,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionTab {
+    pub url: String,
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    pub is_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

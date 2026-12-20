@@ -21,15 +21,15 @@ use crate::browser::tab::{
 };
 use crate::browser::url::normalize_input;
 use crate::db::Database;
-use crate::db::models::{AppSettings, TabLayoutMode};
+use crate::db::models::{AppSettings, SessionTab, TabLayoutMode};
 use crate::ui::autocomplete::AutocompletePopup;
 use crate::ui::downloads_page::DOWNLOADS_PAGE_URL;
 use crate::ui::downloads_popover::DownloadsPopover;
 use crate::ui::find_bar::FindBar;
 use crate::ui::more_options_popover::MoreOptionsPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
-use crate::ui::side_panel::{SidePanel, apply_theme};
-use crate::ui::tab_sidebar::TabSidebar;
+use crate::ui::side_panel::{SidePanel, apply_theme, ensure_private_css_installed};
+use crate::ui::tab_sidebar::{TabSidebar, attach_new_tab_context_menu};
 
 const BROWSER_CSS: &str = "
 window.csd {
@@ -594,6 +594,7 @@ type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 type LayoutChangedCallback = Rc<RefCell<Option<Rc<dyn Fn(TabLayoutMode)>>>>;
 type ToggleCompactCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type NewPrivateTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
 type OpenInspectorCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindInPageCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
@@ -605,6 +606,8 @@ type FindActionCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 pub struct BrowserWindow {
     window: ApplicationWindow,
     db: Database,
+    is_private: bool,
+    ephemeral_session: Option<webkit6::NetworkSession>,
     app_settings: Rc<RefCell<AppSettings>>,
     webkit_settings: WebKitSettings,
     header_bar: HeaderBar,
@@ -634,6 +637,7 @@ pub struct BrowserWindow {
     autocomplete_req_id: Rc<Cell<u64>>,
     progress_bar: ProgressBar,
     tabs: Rc<RefCell<Vec<BrowserTab>>>,
+    closed_tabs: Rc<RefCell<Vec<(String, f64, f64)>>>,
     active_tab_id: Rc<Cell<Option<u64>>>,
     next_tab_id: Rc<Cell<u64>>,
     saved_window_width: Rc<Cell<i32>>,
@@ -643,9 +647,36 @@ pub struct BrowserWindow {
 
 impl BrowserWindow {
     pub fn new(app: &Application, db: Database, initial_settings: AppSettings) -> Self {
+        Self::new_with_mode(app, db, initial_settings, false)
+    }
+
+    pub fn new_private(app: &Application, initial_settings: AppSettings) -> Self {
+        let memory_db =
+            Database::open_in_memory().expect("Failed to open in-memory database for private window");
+        Self::new_with_mode(app, memory_db, initial_settings, true)
+    }
+
+    fn new_with_mode(
+        app: &Application,
+        db: Database,
+        initial_settings: AppSettings,
+        is_private: bool,
+    ) -> Self {
         Self::install_css();
         apply_theme(initial_settings.theme);
-        let download_manager = DownloadManager::new(db.clone());
+        let ephemeral_session = if is_private {
+            let session = webkit6::NetworkSession::new_ephemeral();
+            if let Some(dm) = session.website_data_manager() {
+                dm.set_favicons_enabled(false);
+            }
+            Some(session)
+        } else {
+            None
+        };
+        let download_manager = match &ephemeral_session {
+            Some(session) => DownloadManager::new_for_session(db.clone(), session),
+            None => DownloadManager::new(db.clone()),
+        };
 
         let saved_window_width = Rc::new(Cell::new(initial_settings.window_width.max(320)));
         let saved_window_height = Rc::new(Cell::new(initial_settings.window_height.max(240)));
@@ -653,10 +684,18 @@ impl BrowserWindow {
 
         let window = ApplicationWindow::builder()
             .application(app)
-            .title("Broski")
+            .title(if is_private {
+                "Broski (Private)"
+            } else {
+                "Broski"
+            })
             .default_width(saved_window_width.get())
             .default_height(saved_window_height.get())
             .build();
+        if is_private {
+            ensure_private_css_installed();
+            window.add_css_class("private-window");
+        }
         if saved_window_maximized.get() {
             window.maximize();
         }
@@ -665,7 +704,8 @@ impl BrowserWindow {
         webkit_settings.set_enable_javascript(initial_settings.enable_javascript);
         webkit_settings.set_enable_developer_extras(initial_settings.enable_developer_extras);
 
-        if let Some(session) = webkit6::NetworkSession::default()
+        if !is_private
+            && let Some(session) = webkit6::NetworkSession::default()
             && let Some(data_manager) = session.website_data_manager()
         {
             data_manager.set_favicons_enabled(true);
@@ -783,6 +823,7 @@ impl BrowserWindow {
         let layout_changed_cb: LayoutChangedCallback = Rc::new(RefCell::new(None));
         let toggle_compact_cb: ToggleCompactCallback = Rc::new(RefCell::new(None));
         let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
+        let new_private_tab_cb: NewPrivateTabCallback = Rc::new(RefCell::new(None));
         let open_inspector_cb: OpenInspectorCallback = Rc::new(RefCell::new(None));
         let find_in_page_cb: FindInPageCallback = Rc::new(RefCell::new(None));
         let print_cb: PrintCallback = Rc::new(RefCell::new(None));
@@ -866,6 +907,7 @@ impl BrowserWindow {
             db.clone(),
             app_settings.clone(),
             webkit_settings.clone(),
+            is_private,
             {
                 let open_url_cb = open_url_cb.clone();
                 Rc::new(move |url| {
@@ -897,6 +939,14 @@ impl BrowserWindow {
                 let new_tab_cb = new_tab_cb.clone();
                 Rc::new(move || {
                     if let Some(cb) = new_tab_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let new_private_tab_cb = new_private_tab_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = new_private_tab_cb.borrow().as_ref() {
                         cb();
                     }
                 })
@@ -1091,6 +1141,8 @@ impl BrowserWindow {
         let browser = Self {
             window,
             db,
+            is_private,
+            ephemeral_session,
             app_settings,
             webkit_settings,
             header_bar,
@@ -1120,6 +1172,7 @@ impl BrowserWindow {
             autocomplete_req_id: Rc::new(Cell::new(0)),
             progress_bar,
             tabs: Rc::new(RefCell::new(Vec::new())),
+            closed_tabs: Rc::new(RefCell::new(Vec::new())),
             active_tab_id: Rc::new(Cell::new(None)),
             next_tab_id: Rc::new(Cell::new(1)),
             saved_window_width,
@@ -1144,6 +1197,12 @@ impl BrowserWindow {
             *new_tab_cb.borrow_mut() = Some(Rc::new(move || {
                 let home = b.app_settings.borrow().homepage.clone();
                 b.open_tab(&home);
+            }));
+        }
+        {
+            let b = browser.clone();
+            *new_private_tab_cb.borrow_mut() = Some(Rc::new(move || {
+                b.open_private_window();
             }));
         }
         {
@@ -1209,6 +1268,60 @@ impl BrowserWindow {
     pub fn open_homepage(&self) {
         let homepage = self.app_settings.borrow().homepage.clone();
         self.open_tab(&homepage);
+    }
+
+    pub fn open_initial_tabs(&self) {
+        if !self.is_private && self.app_settings.borrow().session_restore {
+            let saved = self.db.load_session_tabs().unwrap_or_default();
+            let mut active_id_to_select = None;
+            let mut opened_any = false;
+            for entry in saved {
+                if entry.url.is_empty() {
+                    continue;
+                }
+                let id = self.open_tab_with_scroll(&entry.url, entry.scroll_x, entry.scroll_y);
+                opened_any = true;
+                if entry.is_active {
+                    active_id_to_select = Some(id);
+                }
+            }
+            if opened_any {
+                if let Some(target_id) = active_id_to_select {
+                    self.activate_tab(target_id);
+                }
+                return;
+            }
+        }
+        self.open_homepage();
+    }
+
+    fn persist_session(&self) {
+        if self.is_private {
+            return;
+        }
+        if self.app_settings.borrow().session_restore {
+            let active_id = self.active_tab_id.get();
+            let session_tabs: Vec<SessionTab> = self
+                .tabs
+                .borrow()
+                .iter()
+                .filter_map(|t| {
+                    let url = t.current_uri().filter(|u| !u.is_empty())?;
+                    let (scroll_x, scroll_y) = t.scroll_position();
+                    Some(SessionTab {
+                        url,
+                        scroll_x,
+                        scroll_y,
+                        is_active: Some(t.id) == active_id,
+                    })
+                })
+                .collect();
+            if let Err(err) = self.db.save_session_tabs(&session_tabs) {
+                eprintln!("Failed to save session tabs: {err}");
+            }
+        } else if let Err(err) = self.db.clear_session_tabs() {
+            eprintln!("Failed to clear session tabs: {err}");
+        }
     }
 
     fn install_css() {
@@ -1431,7 +1544,12 @@ impl BrowserWindow {
         {
             let b = self.clone();
             self.window.connect_close_request(move |_| {
-                b.persist_window_geometry();
+                if b.is_private {
+                    b.clear_private_data();
+                } else {
+                    b.persist_window_geometry();
+                    b.persist_session();
+                }
                 glib::Propagation::Proceed
             });
         }
@@ -1448,6 +1566,20 @@ impl BrowserWindow {
                 let home = b.app_settings.borrow().homepage.clone();
                 b.open_tab(&home);
             });
+            let on_new_tab = {
+                let b = self.clone();
+                Rc::new(move || {
+                    let home = b.app_settings.borrow().homepage.clone();
+                    b.open_tab(&home);
+                })
+            };
+            let on_new_private_tab = {
+                let b = self.clone();
+                Rc::new(move || {
+                    b.open_private_window();
+                })
+            };
+            attach_new_tab_context_menu(&self.new_tab_btn, on_new_tab, on_new_private_tab);
         }
 
         {
@@ -1662,6 +1794,24 @@ impl BrowserWindow {
         {
             let b = self.clone();
             add_action(
+                "new-private-tab",
+                Rc::new(move || {
+                    b.open_private_window();
+                }),
+            );
+        }
+        {
+            let b = self.clone();
+            add_action(
+                "reopen-closed-tab",
+                Rc::new(move || {
+                    b.reopen_last_closed_tab();
+                }),
+            );
+        }
+        {
+            let b = self.clone();
+            add_action(
                 "close-tab",
                 Rc::new(move || {
                     if let Some(id) = b.active_tab_id.get() {
@@ -1853,6 +2003,54 @@ impl BrowserWindow {
         id
     }
 
+    pub fn open_private_window(&self) {
+        let Some(app) = self.window.application() else {
+            return;
+        };
+        let settings = self.app_settings.borrow().clone();
+        let private_win = BrowserWindow::new_private(&app, settings);
+        private_win.present();
+        private_win.open_homepage();
+    }
+
+    fn clear_private_data(&self) {
+        if let Some(session) = &self.ephemeral_session
+            && let Some(dm) = session.website_data_manager()
+        {
+            dm.clear(
+                webkit6::WebsiteDataTypes::ALL,
+                glib::TimeSpan::from_seconds(0),
+                None::<&gio::Cancellable>,
+                |res| {
+                    if let Err(err) = res {
+                        eprintln!("Failed to clear private window data: {err}");
+                    }
+                },
+            );
+        }
+        self.download_manager.clear_downloads();
+    }
+
+    fn open_tab_with_scroll(&self, uri: &str, scroll_x: f64, scroll_y: f64) -> u64 {
+        let id = self.next_tab_id.get();
+        self.next_tab_id.set(id + 1);
+
+        let tab = BrowserTab::new(
+            id,
+            &self.webkit_settings,
+            self.ephemeral_session.as_ref(),
+            self.db.clone(),
+            &self.download_manager,
+            uri,
+            self.is_private,
+            self.make_tab_callbacks(),
+        );
+        if scroll_x > 0.0 || scroll_y > 0.0 {
+            tab.set_pending_scroll(scroll_x, scroll_y);
+        }
+        self.insert_tab(tab)
+    }
+
     pub fn open_tab(&self, uri: &str) {
         if uri.starts_with(DOWNLOADS_PAGE_URL)
             && let Some(existing_id) = self
@@ -1872,9 +2070,11 @@ impl BrowserWindow {
         let tab = BrowserTab::new(
             id,
             &self.webkit_settings,
+            self.ephemeral_session.as_ref(),
             self.db.clone(),
             &self.download_manager,
             uri,
+            self.is_private,
             self.make_tab_callbacks(),
         );
         self.insert_tab(tab);
@@ -1889,6 +2089,7 @@ impl BrowserWindow {
             web_view,
             self.db.clone(),
             &self.download_manager,
+            self.is_private,
             self.make_tab_callbacks(),
         );
         self.insert_tab(tab)
@@ -1994,6 +2195,16 @@ impl BrowserWindow {
         };
 
         let removed = tabs.remove(idx);
+        if !self.is_private
+            && let Some(url) = removed.current_uri().filter(|u| !u.is_empty())
+        {
+            let (scroll_x, scroll_y) = removed.scroll_position();
+            let mut closed = self.closed_tabs.borrow_mut();
+            closed.push((url, scroll_x, scroll_y));
+            if closed.len() > 25 {
+                closed.remove(0);
+            }
+        }
         self.tab_strip.remove(&removed.tab_widget);
         self.stack.remove(&removed.content_stack);
 
@@ -2013,6 +2224,16 @@ impl BrowserWindow {
 
         if let Some(target_id) = next_id {
             self.activate_tab(target_id);
+        }
+    }
+
+    fn reopen_last_closed_tab(&self) {
+        if self.is_private {
+            return;
+        }
+        let last = self.closed_tabs.borrow_mut().pop();
+        if let Some((url, scroll_x, scroll_y)) = last {
+            self.open_tab_with_scroll(&url, scroll_x, scroll_y);
         }
     }
 
@@ -2107,7 +2328,12 @@ impl BrowserWindow {
         }
 
         let title = tab.display_title();
-        self.window.set_title(Some(&format!("{title} — Broski")));
+        if self.is_private {
+            self.window
+                .set_title(Some(&format!("{title} — Broski (Private)")));
+        } else {
+            self.window.set_title(Some(&format!("{title} — Broski")));
+        }
     }
 
     fn url_entry_is_focused(&self) -> bool {
