@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, EventControllerMotion, EventControllerScroll,
-    EventControllerScrollFlags, Image, Label, Orientation, PropagationPhase, Stack, gdk, glib,
+    EventControllerScrollFlags, Image, Label, Orientation, PropagationPhase, Stack, gdk, gio, glib,
     pango,
 };
 use webkit6::prelude::*;
@@ -55,6 +55,124 @@ pub fn is_default_zoom(zoom: f64) -> bool {
 /// Formats a WebKit zoom factor as a percentage string (e.g. `"125%"`).
 pub fn format_zoom_percent(zoom: f64) -> String {
     format!("{}%", (zoom * 100.0).round() as i32)
+}
+
+/// Represents the TLS/connection security state of a browser tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PageSecurity {
+    Secure,
+    Insecure,
+    CertificateError(String),
+    Internal,
+    Local,
+    Unknown,
+}
+
+impl PageSecurity {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Secure => "Secure",
+            Self::Insecure => "Not Secure",
+            Self::CertificateError(_) => "Certificate Error",
+            Self::Internal => "Internal Page",
+            Self::Local => "Local Page",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    pub fn icon_name(&self) -> &'static str {
+        match self {
+            Self::Secure => "channel-secure-symbolic",
+            Self::Insecure | Self::CertificateError(_) => "channel-insecure-symbolic",
+            Self::Internal | Self::Local => "dialog-information-symbolic",
+            Self::Unknown => "dialog-question-symbolic",
+        }
+    }
+
+    pub fn css_class(&self) -> &'static str {
+        match self {
+            Self::Secure => "security-secure",
+            Self::Insecure | Self::CertificateError(_) => "security-insecure",
+            Self::Internal | Self::Local | Self::Unknown => "security-neutral",
+        }
+    }
+
+    pub fn tooltip(&self) -> String {
+        match self {
+            Self::Secure => "Connection is encrypted with a valid TLS certificate".to_string(),
+            Self::Insecure => "Connection is not encrypted (HTTP)".to_string(),
+            Self::CertificateError(details) => {
+                format!("TLS certificate problem: {details}")
+            }
+            Self::Internal => "Built-in Broski page".to_string(),
+            Self::Local => "Local or browser-internal resource".to_string(),
+            Self::Unknown => "Connection security status unavailable".to_string(),
+        }
+    }
+}
+
+/// Formats `gio::TlsCertificateFlags` into a concise human-readable list.
+pub fn format_tls_flags(flags: gio::TlsCertificateFlags) -> String {
+    let mut reasons = Vec::new();
+    if flags.contains(gio::TlsCertificateFlags::UNKNOWN_CA) {
+        reasons.push("untrusted issuer");
+    }
+    if flags.contains(gio::TlsCertificateFlags::BAD_IDENTITY) {
+        reasons.push("hostname mismatch");
+    }
+    if flags.contains(gio::TlsCertificateFlags::NOT_ACTIVATED) {
+        reasons.push("not yet valid");
+    }
+    if flags.contains(gio::TlsCertificateFlags::EXPIRED) {
+        reasons.push("expired");
+    }
+    if flags.contains(gio::TlsCertificateFlags::REVOKED) {
+        reasons.push("revoked");
+    }
+    if flags.contains(gio::TlsCertificateFlags::INSECURE) {
+        reasons.push("weak algorithm");
+    }
+    if flags.contains(gio::TlsCertificateFlags::GENERIC_ERROR) {
+        reasons.push("validation failed");
+    }
+    if reasons.is_empty() {
+        "invalid certificate".to_string()
+    } else {
+        reasons.join(", ")
+    }
+}
+
+/// Classifies page security from URI, internal-page flag, and optional WebKit TLS flags.
+pub fn classify_page_security(
+    uri: Option<&str>,
+    is_internal: bool,
+    tls_flags: Option<gio::TlsCertificateFlags>,
+) -> PageSecurity {
+    if is_internal {
+        return PageSecurity::Internal;
+    }
+    let Some(uri) = uri.filter(|u| !u.is_empty()) else {
+        return PageSecurity::Unknown;
+    };
+    let lower = uri.to_ascii_lowercase();
+    if lower.starts_with("broski://") {
+        PageSecurity::Internal
+    } else if lower.starts_with("file://")
+        || lower.starts_with("about:")
+        || lower.starts_with("data:")
+    {
+        PageSecurity::Local
+    } else if lower.starts_with("http://") {
+        PageSecurity::Insecure
+    } else if lower.starts_with("https://") {
+        match tls_flags {
+            Some(flags) if flags.is_empty() => PageSecurity::Secure,
+            Some(flags) => PageSecurity::CertificateError(format_tls_flags(flags)),
+            None => PageSecurity::Unknown,
+        }
+    } else {
+        PageSecurity::Unknown
+    }
 }
 
 /// Returns `true` when a navigation action is a middle-click on a link.
@@ -623,6 +741,24 @@ impl BrowserTab {
         }
     }
 
+    pub fn security_status(&self) -> PageSecurity {
+        if self.is_internal_page() {
+            return PageSecurity::Internal;
+        }
+        let uri = self.web_view.uri();
+        let tls_flags = self.web_view.tls_info().map(|(_cert, flags)| flags);
+        classify_page_security(uri.as_deref(), false, tls_flags)
+    }
+
+    pub fn open_inspector(&self) {
+        if self.is_internal_page() {
+            return;
+        }
+        if let Some(inspector) = self.web_view.inspector() {
+            inspector.show();
+        }
+    }
+
     pub fn set_active_style(&self, active: bool) {
         if active {
             self.tab_widget.add_css_class("active-tab");
@@ -675,10 +811,10 @@ impl BrowserTab {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_ZOOM_LEVEL, format_zoom_percent, is_default_zoom, is_middle_click_link,
-        next_zoom_in, next_zoom_out,
+        DEFAULT_ZOOM_LEVEL, PageSecurity, classify_page_security, format_zoom_percent,
+        is_default_zoom, is_middle_click_link, next_zoom_in, next_zoom_out,
     };
-    use gtk4::gdk;
+    use gtk4::{gdk, gio};
     use webkit6::NavigationType;
 
     #[test]
@@ -721,5 +857,57 @@ mod tests {
             NavigationType::FormSubmitted,
             gdk::BUTTON_MIDDLE
         ));
+    }
+
+    #[test]
+    fn classifies_page_security_states() {
+        assert_eq!(
+            classify_page_security(
+                Some("https://example.com"),
+                false,
+                Some(gio::TlsCertificateFlags::empty())
+            ),
+            PageSecurity::Secure
+        );
+        assert_eq!(
+            classify_page_security(
+                Some("https://example.com"),
+                false,
+                Some(gio::TlsCertificateFlags::EXPIRED | gio::TlsCertificateFlags::BAD_IDENTITY)
+            ),
+            PageSecurity::CertificateError("hostname mismatch, expired".to_string())
+        );
+        assert_eq!(
+            classify_page_security(Some("https://example.com"), false, None),
+            PageSecurity::Unknown
+        );
+        assert_eq!(
+            classify_page_security(Some("http://example.com"), false, None),
+            PageSecurity::Insecure
+        );
+        assert_eq!(
+            classify_page_security(Some("broski://downloads"), false, None),
+            PageSecurity::Internal
+        );
+        assert_eq!(
+            classify_page_security(Some("https://example.com"), true, None),
+            PageSecurity::Internal
+        );
+        assert_eq!(
+            classify_page_security(Some("about:blank"), false, None),
+            PageSecurity::Local
+        );
+        assert_eq!(
+            classify_page_security(Some("file:///tmp/index.html"), false, None),
+            PageSecurity::Local
+        );
+        assert_eq!(
+            classify_page_security(None, false, None),
+            PageSecurity::Unknown
+        );
+        assert_eq!(
+            classify_page_security(Some(""), false, None),
+            PageSecurity::Unknown
+        );
     }
 }

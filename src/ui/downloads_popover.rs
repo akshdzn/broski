@@ -11,6 +11,7 @@ use gtk4::{
 
 use crate::browser::downloads::{DownloadManager, OpenFileOutcome, format_bytes};
 use crate::db::models::{DownloadEntry, DownloadStatus};
+use crate::ui::popover_anim::PopoverAnimator;
 
 const POPOVER_WIDTH: i32 = 340;
 const MAX_LIST_HEIGHT: i32 = 340;
@@ -27,6 +28,7 @@ struct RenderedCard {
 #[derive(Clone)]
 pub struct DownloadsPopover {
     popover: Popover,
+    animator: PopoverAnimator,
     list_box: GtkBox,
     download_manager: DownloadManager,
     pulse_bars: Rc<RefCell<Vec<ProgressBar>>>,
@@ -69,6 +71,7 @@ impl DownloadsPopover {
         popover.set_autohide(true);
         popover.add_css_class("downloads-popover");
         popover.set_child(Some(&root));
+        let animator = PopoverAnimator::new(&popover);
 
         let pulse_bars: Rc<RefCell<Vec<ProgressBar>>> = Rc::new(RefCell::new(Vec::new()));
         let rendered_order: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
@@ -76,11 +79,11 @@ impl DownloadsPopover {
             Rc::new(RefCell::new(HashMap::new()));
 
         {
-            let popover = popover.clone();
+            let animator = animator.clone();
             let on_show_all = on_show_all.clone();
             show_all_btn.connect_clicked(move |_| {
-                popover.popdown();
-                on_show_all();
+                let on_show_all = on_show_all.clone();
+                animator.popdown_then(move || on_show_all());
             });
         }
 
@@ -100,6 +103,7 @@ impl DownloadsPopover {
 
         let instance = Self {
             popover,
+            animator,
             list_box,
             download_manager: download_manager.clone(),
             pulse_bars,
@@ -130,7 +134,7 @@ impl DownloadsPopover {
         }
         self.popover.set_position(position);
         self.rebuild();
-        self.popover.popup();
+        self.animator.popup();
     }
 
     pub fn unparent(&self) {
@@ -244,11 +248,11 @@ impl DownloadsPopover {
         folder_btn.add_css_class("download-action-btn");
         {
             let dm = self.download_manager.clone();
-            let popover = self.popover.clone();
+            let animator = self.animator.clone();
             let id = entry.id;
             folder_btn.connect_clicked(move |_| {
-                popover.popdown();
-                dm.open_folder(id);
+                let dm = dm.clone();
+                animator.popdown_then(move || dm.open_folder(id));
             });
         }
         actions.append(&folder_btn);
@@ -280,12 +284,12 @@ impl DownloadsPopover {
         let click = GestureClick::new();
         {
             let dm = self.download_manager.clone();
-            let popover = self.popover.clone();
+            let animator = self.animator.clone();
             let subtitle = subtitle.clone();
             let id = entry.id;
             click.connect_released(move |_, _, _, _| {
                 match dm.open_file(id) {
-                    OpenFileOutcome::Opened => popover.popdown(),
+                    OpenFileOutcome::Opened => animator.popdown(),
                     OpenFileOutcome::QueuedUntilFinished => {
                         subtitle.set_text("Will be opened after download finishes");
                     }

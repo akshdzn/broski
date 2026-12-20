@@ -21,6 +21,7 @@ lightweight linux browser. WIP
 - [x] Page zoom controls (`Ctrl++`, `Ctrl+-`, `Ctrl+0`) + scroll wheel
 - [x] Fullscreen support (`F11` and HTML5 video fullscreen)
 - [x] Cookie & site data management (inspect and clear per-site storage)
+- [x] Security / HTTPS certificate status indicator in the address bar
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
 - [ ] Find in page (`Ctrl+F` with match count and next/previous navigation)
 - [ ] Private / incognito browsing mode (ephemeral session, no history recording)
@@ -28,4 +29,3 @@ lightweight linux browser. WIP
 - [ ] Site permissions prompts (camera, microphone, geolocation, notifications)
 - [ ] Print & save page as PDF (`Ctrl+P` / `Ctrl+S`)
 - [ ] Custom context menu actions (open in new tab, copy link, save image, inspect)
-- [ ] Security / HTTPS certificate status indicator in the address bar

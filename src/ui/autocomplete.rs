@@ -9,6 +9,7 @@ use gtk4::{
 
 use crate::browser::autocomplete::{Suggestion, SuggestionKind};
 use crate::db::models::TabLayoutMode;
+use crate::ui::popover_anim::PopoverAnimator;
 
 const VERTICAL_POPUP_WIDTH: i32 = 380;
 const MIN_HORIZONTAL_POPUP_WIDTH: i32 = 320;
@@ -17,6 +18,7 @@ const MAX_POPUP_HEIGHT: i32 = 360;
 #[derive(Clone)]
 pub struct AutocompletePopup {
     popover: Popover,
+    animator: PopoverAnimator,
     list_box: ListBox,
     anchor: Entry,
     suggestions: Rc<RefCell<Vec<Suggestion>>>,
@@ -48,25 +50,27 @@ impl AutocompletePopup {
         popover.set_position(PositionType::Bottom);
         popover.add_css_class("autocomplete-popover");
         popover.set_child(Some(&scrolled));
+        let animator = PopoverAnimator::new(&popover);
 
         let suggestions: Rc<RefCell<Vec<Suggestion>>> = Rc::new(RefCell::new(Vec::new()));
 
         {
             let suggestions = suggestions.clone();
-            let popover = popover.clone();
+            let animator = animator.clone();
             list_box.connect_row_activated(move |_, row| {
                 let idx = row.index();
                 if idx >= 0
                     && let Some(item) = suggestions.borrow().get(idx as usize).cloned()
                 {
-                    popover.popdown();
-                    on_activate(&item);
+                    let on_activate = on_activate.clone();
+                    animator.popdown_then(move || on_activate(&item));
                 }
             });
         }
 
         Self {
             popover,
+            animator,
             list_box,
             anchor: anchor.clone(),
             suggestions,
@@ -103,14 +107,14 @@ impl AutocompletePopup {
         }
 
         if !self.popover.is_visible() {
-            self.popover.popup();
+            self.animator.popup_with_duration(110.0);
         }
     }
 
     pub fn hide(&self) {
         self.list_box.unselect_all();
         if self.popover.is_visible() {
-            self.popover.popdown();
+            self.animator.popdown();
         }
     }
 

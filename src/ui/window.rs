@@ -16,13 +16,16 @@ use crate::browser::autocomplete::{
     fetch_search_suggestions_sync, should_fetch_remote_suggestions,
 };
 use crate::browser::downloads::DownloadManager;
-use crate::browser::tab::{BrowserTab, TabCallbacks, format_zoom_percent, is_default_zoom};
+use crate::browser::tab::{
+    BrowserTab, PageSecurity, TabCallbacks, format_zoom_percent, is_default_zoom,
+};
 use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, TabLayoutMode};
 use crate::ui::autocomplete::AutocompletePopup;
 use crate::ui::downloads_page::DOWNLOADS_PAGE_URL;
 use crate::ui::downloads_popover::DownloadsPopover;
+use crate::ui::more_options_popover::MoreOptionsPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
 use crate::ui::side_panel::{SidePanel, apply_theme};
 use crate::ui::tab_sidebar::TabSidebar;
@@ -201,8 +204,106 @@ headerbar {
 .url-zoom-btn:active {
     background-color: alpha(@window_fg_color, 0.24);
 }
-entry.has-zoom-badge {
-    padding-right: 54px;
+.url-options-btn {
+    padding: 3px;
+    min-height: 22px;
+    min-width: 22px;
+    border-radius: 5px;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    opacity: 0.72;
+}
+.url-options-btn:hover {
+    background-color: alpha(@window_fg_color, 0.12);
+    opacity: 1.0;
+}
+.url-options-btn:active {
+    background-color: alpha(@window_fg_color, 0.20);
+}
+.url-overlay entry {
+    padding-right: 34px;
+}
+.url-overlay entry.has-zoom-badge {
+    padding-right: 84px;
+}
+.more-options-popover contents {
+    padding: 10px;
+    border-radius: 14px;
+}
+.more-options-quick-btn,
+button.more-options-quick-btn {
+    padding: 4px 6px;
+    min-height: 28px;
+    border-radius: 8px;
+    background-color: alpha(@window_fg_color, 0.08);
+    background-image: none;
+    border: none;
+    box-shadow: none;
+}
+.more-options-quick-btn:hover,
+button.more-options-quick-btn:hover {
+    background-color: alpha(@window_fg_color, 0.14);
+}
+.more-options-quick-btn:active,
+button.more-options-quick-btn:active {
+    background-color: alpha(@window_fg_color, 0.20);
+}
+.more-options-section-title {
+    font-size: 0.8em;
+    font-weight: 600;
+    opacity: 0.6;
+    padding: 2px 2px 0 2px;
+}
+.more-options-row {
+    padding: 6px 4px;
+    border-radius: 10px;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+}
+.more-options-row:hover {
+    background-color: alpha(@window_fg_color, 0.08);
+}
+.more-options-row:active {
+    background-color: alpha(@window_fg_color, 0.14);
+}
+.more-options-row-icon {
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 999px;
+    background-color: alpha(@accent_bg_color, 0.20);
+    color: @accent_color;
+}
+.more-options-row-title {
+    font-weight: 600;
+    font-size: 0.92em;
+}
+.more-options-row-subtitle {
+    font-size: 0.8em;
+    opacity: 0.65;
+}
+.more-options-sep {
+    margin: 2px 0;
+    opacity: 0.35;
+}
+.more-options-security-pill {
+    padding: 5px 10px;
+    border-radius: 8px;
+    background-color: alpha(@window_fg_color, 0.06);
+    font-size: 0.86em;
+    font-weight: 600;
+}
+.more-options-security-pill.security-secure {
+    color: @success_color;
+    background-color: alpha(@success_color, 0.14);
+}
+.more-options-security-pill.security-insecure {
+    color: @error_color;
+    background-color: alpha(@error_color, 0.14);
+}
+.more-options-security-pill.security-neutral {
+    opacity: 0.8;
 }
 .autocomplete-popover contents {
     padding: 4px;
@@ -422,6 +523,18 @@ entry.has-zoom-badge {
 .popup-url {
     font-size: 0.78em;
 }
+.popover-anim-content {
+    transform-origin: top center;
+    transform: scale(0.92) translateY(-6px);
+    transition: transform 180ms cubic-bezier(0.22, 1.2, 0.36, 1.0);
+}
+.popover-anim-content.popover-anim-open {
+    transform: scale(1) translateY(0);
+}
+.popover-anim-content.popover-anim-closing {
+    transform: scale(0.94) translateY(-4px);
+    transition: transform 110ms cubic-bezier(0.4, 0.0, 1.0, 1.0);
+}
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
@@ -429,6 +542,7 @@ type LayoutChangedCallback = Rc<RefCell<Option<Rc<dyn Fn(TabLayoutMode)>>>>;
 type ToggleCompactCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
+type OpenInspectorCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
 #[derive(Clone)]
 pub struct BrowserWindow {
@@ -451,6 +565,8 @@ pub struct BrowserWindow {
     downloads_btn: Button,
     download_manager: DownloadManager,
     downloads_popover: DownloadsPopover,
+    more_options_btn: Button,
+    more_options_popover: MoreOptionsPopover,
     url_entry: Entry,
     url_overlay: Overlay,
     zoom_btn: Button,
@@ -548,21 +664,34 @@ impl BrowserWindow {
         progress_bar.add_css_class("url-progress-bar");
 
         let zoom_btn = Button::new();
-        zoom_btn.set_halign(Align::End);
         zoom_btn.set_valign(Align::Center);
-        zoom_btn.set_margin_end(6);
         zoom_btn.set_focus_on_click(false);
         zoom_btn.set_can_focus(false);
         zoom_btn.set_visible(false);
         zoom_btn.set_tooltip_text(Some("Reset zoom to 100% (Ctrl+0)"));
         zoom_btn.add_css_class("url-zoom-btn");
 
+        let more_options_btn = Button::from_icon_name("preferences-other-symbolic");
+        more_options_btn.set_has_frame(false);
+        more_options_btn.set_valign(Align::Center);
+        more_options_btn.set_focus_on_click(false);
+        more_options_btn.set_can_focus(false);
+        more_options_btn.set_tooltip_text(Some("Page Options"));
+        more_options_btn.add_css_class("url-options-btn");
+
+        let url_end_box = GtkBox::new(Orientation::Horizontal, 4);
+        url_end_box.set_halign(Align::End);
+        url_end_box.set_valign(Align::Center);
+        url_end_box.set_margin_end(5);
+        url_end_box.append(&zoom_btn);
+        url_end_box.append(&more_options_btn);
+
         let url_overlay = Overlay::new();
         url_overlay.set_overflow(Overflow::Hidden);
         url_overlay.add_css_class("url-overlay");
         url_overlay.set_child(Some(&url_entry));
         url_overlay.add_overlay(&progress_bar);
-        url_overlay.add_overlay(&zoom_btn);
+        url_overlay.add_overlay(&url_end_box);
 
         let url_box = GtkBox::new(Orientation::Horizontal, 0);
         url_box.append(&url_overlay);
@@ -596,6 +725,16 @@ impl BrowserWindow {
         let layout_changed_cb: LayoutChangedCallback = Rc::new(RefCell::new(None));
         let toggle_compact_cb: ToggleCompactCallback = Rc::new(RefCell::new(None));
         let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
+        let open_inspector_cb: OpenInspectorCallback = Rc::new(RefCell::new(None));
+
+        let more_options_popover = MoreOptionsPopover::new({
+            let open_inspector_cb = open_inspector_cb.clone();
+            Rc::new(move || {
+                if let Some(cb) = open_inspector_cb.borrow().as_ref() {
+                    cb();
+                }
+            })
+        });
 
         let downloads_popover = DownloadsPopover::new(download_manager.clone(), {
             let open_url_cb = open_url_cb.clone();
@@ -846,6 +985,8 @@ impl BrowserWindow {
             downloads_btn,
             download_manager,
             downloads_popover,
+            more_options_btn,
+            more_options_popover,
             url_entry,
             url_overlay,
             zoom_btn,
@@ -885,6 +1026,12 @@ impl BrowserWindow {
             let b = browser.clone();
             *suggestion_cb.borrow_mut() = Some(Rc::new(move |suggestion| {
                 b.activate_suggestion(suggestion);
+            }));
+        }
+        {
+            let b = browser.clone();
+            *open_inspector_cb.borrow_mut() = Some(Rc::new(move || {
+                b.with_active_tab(|t| t.open_inspector());
             }));
         }
 
@@ -930,6 +1077,7 @@ impl BrowserWindow {
     pub fn apply_tab_layout(&self, mode: TabLayoutMode) {
         self.autocomplete.hide();
         self.downloads_popover.unparent();
+        self.more_options_popover.unparent();
         let is_vertical = mode == TabLayoutMode::Vertical;
         if is_vertical {
             self.tab_bar_row.set_visible(false);
@@ -1044,6 +1192,7 @@ impl BrowserWindow {
         if fullscreen {
             self.autocomplete.hide();
             self.downloads_popover.unparent();
+            self.more_options_popover.unparent();
             self.window.add_css_class("fullscreen-window");
             self.stack.add_css_class("fullscreen-stack");
             self.header_bar.set_visible(false);
@@ -1301,6 +1450,26 @@ impl BrowserWindow {
                     PositionType::Bottom
                 };
                 b.downloads_popover.open_for(btn, pos);
+            });
+        }
+
+        {
+            let b = self.clone();
+            self.more_options_btn.connect_clicked(move |btn| {
+                let security = b
+                    .active_tab_id
+                    .get()
+                    .and_then(|id| {
+                        b.tabs
+                            .borrow()
+                            .iter()
+                            .find(|t| t.id == id)
+                            .map(|t| t.security_status())
+                    })
+                    .unwrap_or(PageSecurity::Unknown);
+                let show_dev_mode = b.webkit_settings.enables_developer_extras();
+                b.more_options_popover
+                    .open_for(btn, PositionType::Bottom, &security, show_dev_mode);
             });
         }
 

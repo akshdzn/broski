@@ -16,6 +16,7 @@ use crate::browser::site_data;
 use crate::db::Database;
 use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
 use crate::ui::clear_data_dialog;
+use crate::ui::popover_anim::PopoverAnimator;
 
 const DARK_CSS: &str = "
 @define-color window_bg_color #111111;
@@ -49,6 +50,7 @@ popover.background > contents,
 popover.menu > contents,
 .autocomplete-popover > contents,
 .downloads-popover > contents,
+.more-options-popover > contents,
 .history-context-popover > contents {
     background-color: #161616;
     background-image: none;
@@ -514,9 +516,10 @@ impl SidePanel {
                         popover.connect_closed(move |_| {
                             pop_close.unparent();
                         });
+                        let animator = PopoverAnimator::new(&popover);
 
                         {
-                            let pop = popover.clone();
+                            let animator = animator.clone();
                             let db = db.clone();
                             let refresh_cb = refresh_cb.clone();
                             let entry_id = entry.id;
@@ -524,24 +527,26 @@ impl SidePanel {
                                 if let Err(err) = db.delete_history_entry(entry_id) {
                                     eprintln!("Failed to delete history entry: {err}");
                                 }
-                                pop.popdown();
-                                if let Some(cb) = refresh_cb.borrow().as_ref() {
-                                    cb();
-                                }
+                                let refresh_cb = refresh_cb.clone();
+                                animator.popdown_then(move || {
+                                    if let Some(cb) = refresh_cb.borrow().as_ref() {
+                                        cb();
+                                    }
+                                });
                             });
                         }
 
                         {
-                            let pop = popover.clone();
+                            let animator = animator.clone();
                             let entry_url = entry.url.clone();
                             delete_site_btn.connect_clicked(move |_| {
                                 site_data::remove_site_data_for_url(&entry_url);
                                 favicon::remove_cached_favicon(&entry_url);
-                                pop.popdown();
+                                animator.popdown();
                             });
                         }
 
-                        popover.popup();
+                        animator.popup();
                     });
                 }
                 card_box.add_controller(right_click);
