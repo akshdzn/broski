@@ -29,6 +29,6 @@ lightweight linux browser. WIP
 - [x] Print & save page as PDF (`Ctrl+P`)
 - [x] Private / incognito browsing mode (ephemeral session, no history recording)
 - [x] Session restore & reopen closed tab (`Ctrl+Shift+T`, restore tabs on startup)
+- [x] Site permissions prompts (camera, microphone, geolocation, notifications)
 - [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
-- [ ] Site permissions prompts (camera, microphone, geolocation, notifications)
 - [ ] Custom context menu actions (open in new tab, copy link, save image, inspect)

@@ -46,6 +46,15 @@ fn main() -> glib::ExitCode {
             AppSettings::default()
         });
 
+        // Expose the PipeWire socket to WebKit's WebProcess sandbox so GStreamer
+        // can access camera/audio devices without disabling the sandbox.
+        if let Some(ctx) = webkit6::WebContext::default() {
+            let pipewire_sock = glib::user_runtime_dir().join("pipewire-0");
+            if pipewire_sock.exists() {
+                ctx.add_path_to_sandbox(&pipewire_sock, false);
+            }
+        }
+
         let browser = BrowserWindow::new(app, db, settings);
         browser.present();
         browser.open_initial_tabs();

@@ -1,21 +1,34 @@
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Image, Label, Orientation, Popover, PositionType, Separator,
-    Widget,
+    Align, Box as GtkBox, Button, DropDown, Image, Label, Orientation, PolicyType, Popover,
+    PositionType, ScrolledWindow, Separator, Stack, StackTransitionType, Widget, pango,
 };
 
+use crate::browser::permissions::{PermissionDecision, PermissionKind, display_origin};
 use crate::browser::tab::PageSecurity;
 use crate::ui::popover_anim::PopoverAnimator;
 
-const POPOVER_WIDTH: i32 = 264;
+const POPOVER_WIDTH: i32 = 276;
+const PERMISSIONS_MAX_HEIGHT: i32 = 290;
+
+pub type SetPermissionCallback = Rc<dyn Fn(&str, PermissionKind, PermissionDecision)>;
 
 /// Arc-inspired page options popover anchored to the address bar.
 #[derive(Clone)]
 pub struct MoreOptionsPopover {
     popover: Popover,
     animator: PopoverAnimator,
+    stack: Stack,
+    permissions_row_btn: Button,
+    permissions_row_subtitle: Label,
+    permissions_site_label: Label,
+    permission_dropdowns: Rc<Vec<(PermissionKind, DropDown)>>,
+    current_origin: Rc<RefCell<Option<String>>>,
+    suppress_updates: Rc<Cell<bool>>,
     settings_section: GtkBox,
     dev_mode_btn: Button,
     security_pill: GtkBox,
@@ -28,21 +41,31 @@ impl MoreOptionsPopover {
         on_open_inspector: Rc<dyn Fn()>,
         on_find_in_page: Rc<dyn Fn()>,
         on_print: Rc<dyn Fn()>,
+        on_set_permission: SetPermissionCallback,
     ) -> Self {
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        root.set_size_request(POPOVER_WIDTH, -1);
-        root.add_css_class("more-options-popover-body");
-
-        // Top row of 4 quick-action placeholder buttons.
-        let quick_row = GtkBox::new(Orientation::Horizontal, 6);
-        quick_row.set_homogeneous(true);
-        quick_row.add_css_class("more-options-quick-row");
-
         let popover = Popover::new();
         popover.set_has_arrow(true);
         popover.set_autohide(true);
         popover.add_css_class("more-options-popover");
+
+        let stack = Stack::new();
+        stack.set_transition_type(StackTransitionType::SlideLeftRight);
+        stack.set_transition_duration(180);
+        stack.set_vhomogeneous(false);
+        stack.set_hhomogeneous(true);
+        stack.set_interpolate_size(true);
+        popover.set_child(Some(&stack));
+
         let animator = PopoverAnimator::new(&popover);
+
+        let main_page = GtkBox::new(Orientation::Vertical, 10);
+        main_page.set_size_request(POPOVER_WIDTH, -1);
+        main_page.add_css_class("more-options-popover-body");
+
+        // Top row of 4 quick-action buttons.
+        let quick_row = GtkBox::new(Orientation::Horizontal, 6);
+        quick_row.set_homogeneous(true);
+        quick_row.add_css_class("more-options-quick-row");
 
         let quick_actions = [
             ("edit-find-symbolic", "Find in Page"),
@@ -75,26 +98,89 @@ impl MoreOptionsPopover {
             }
             quick_row.append(&btn);
         }
-        root.append(&quick_row);
+        main_page.append(&quick_row);
 
-        // Settings section (hidden when global developer extras setting is off).
-        let settings_section = GtkBox::new(Orientation::Vertical, 6);
+        // Settings section: Permissions (always shown) + Developer Mode (when enabled).
+        let settings_section = GtkBox::new(Orientation::Vertical, 4);
 
         let settings_title = Label::new(Some("Settings"));
         settings_title.set_xalign(0.0);
         settings_title.add_css_class("more-options-section-title");
 
+        let current_origin: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let suppress_updates = Rc::new(Cell::new(false));
+
+        let perm_icon = Image::from_icon_name("security-high-symbolic");
+        perm_icon.set_pixel_size(16);
+        perm_icon.set_margin_start(8);
+        perm_icon.set_margin_end(8);
+        perm_icon.set_valign(Align::Center);
+        perm_icon.set_halign(Align::Center);
+
+        let perm_icon_badge = GtkBox::new(Orientation::Horizontal, 0);
+        perm_icon_badge.set_size_request(32, 32);
+        perm_icon_badge.set_halign(Align::Start);
+        perm_icon_badge.set_valign(Align::Center);
+        perm_icon_badge.set_hexpand(false);
+        perm_icon_badge.add_css_class("more-options-row-icon");
+        perm_icon_badge.append(&perm_icon);
+
+        let perm_title = Label::new(Some("Permissions"));
+        perm_title.set_xalign(0.0);
+        perm_title.add_css_class("more-options-row-title");
+
+        let permissions_row_subtitle = Label::new(Some("Ask when requested"));
+        permissions_row_subtitle.set_xalign(0.0);
+        permissions_row_subtitle.set_ellipsize(pango::EllipsizeMode::End);
+        permissions_row_subtitle.add_css_class("more-options-row-subtitle");
+
+        let perm_text = GtkBox::new(Orientation::Vertical, 1);
+        perm_text.set_hexpand(true);
+        perm_text.set_halign(Align::Fill);
+        perm_text.set_valign(Align::Center);
+        perm_text.append(&perm_title);
+        perm_text.append(&permissions_row_subtitle);
+
+        let chevron = Image::from_icon_name("go-next-symbolic");
+        chevron.set_pixel_size(14);
+        chevron.set_halign(Align::End);
+        chevron.set_valign(Align::Center);
+        chevron.add_css_class("more-options-chevron");
+
+        let perm_row_content = GtkBox::new(Orientation::Horizontal, 10);
+        perm_row_content.set_halign(Align::Fill);
+        perm_row_content.set_hexpand(true);
+        perm_row_content.set_valign(Align::Center);
+        perm_row_content.append(&perm_icon_badge);
+        perm_row_content.append(&perm_text);
+        perm_row_content.append(&chevron);
+
+        let permissions_row_btn = Button::new();
+        permissions_row_btn.set_has_frame(false);
+        permissions_row_btn.set_hexpand(true);
+        permissions_row_btn.set_child(Some(&perm_row_content));
+        permissions_row_btn.set_tooltip_text(Some("Manage site permissions"));
+        permissions_row_btn.add_css_class("more-options-row");
+
+        {
+            let stack = stack.clone();
+            permissions_row_btn.connect_clicked(move |_| {
+                stack.set_visible_child_name("permissions");
+            });
+        }
+
         let dev_icon = Image::from_icon_name("utilities-terminal-symbolic");
         dev_icon.set_pixel_size(16);
-        dev_icon.set_hexpand(true);
-        dev_icon.set_vexpand(true);
+        dev_icon.set_margin_start(8);
+        dev_icon.set_margin_end(8);
         dev_icon.set_valign(Align::Center);
         dev_icon.set_halign(Align::Center);
 
         let dev_icon_badge = GtkBox::new(Orientation::Horizontal, 0);
         dev_icon_badge.set_size_request(32, 32);
-        dev_icon_badge.set_halign(Align::Center);
+        dev_icon_badge.set_halign(Align::Start);
         dev_icon_badge.set_valign(Align::Center);
+        dev_icon_badge.set_hexpand(false);
         dev_icon_badge.add_css_class("more-options-row-icon");
         dev_icon_badge.append(&dev_icon);
 
@@ -108,12 +194,14 @@ impl MoreOptionsPopover {
 
         let dev_text = GtkBox::new(Orientation::Vertical, 1);
         dev_text.set_hexpand(true);
+        dev_text.set_halign(Align::Fill);
         dev_text.set_valign(Align::Center);
         dev_text.append(&dev_title);
         dev_text.append(&dev_subtitle);
 
         let dev_row_content = GtkBox::new(Orientation::Horizontal, 10);
-        dev_row_content.set_halign(Align::Start);
+        dev_row_content.set_halign(Align::Fill);
+        dev_row_content.set_hexpand(true);
         dev_row_content.set_valign(Align::Center);
         dev_row_content.append(&dev_icon_badge);
         dev_row_content.append(&dev_text);
@@ -136,11 +224,12 @@ impl MoreOptionsPopover {
 
         settings_section.append(&settings_title);
         settings_section.append(&dev_mode_btn);
-        root.append(&settings_section);
+        settings_section.append(&permissions_row_btn);
+        main_page.append(&settings_section);
 
         let separator = Separator::new(Orientation::Horizontal);
         separator.add_css_class("more-options-sep");
-        root.append(&separator);
+        main_page.append(&separator);
 
         // Footer row: HTTPS / TLS certificate status pill.
         let footer_row = GtkBox::new(Orientation::Horizontal, 8);
@@ -162,13 +251,134 @@ impl MoreOptionsPopover {
         security_pill.append(&security_label);
 
         footer_row.append(&security_pill);
-        root.append(&footer_row);
+        main_page.append(&footer_row);
 
-        popover.set_child(Some(&root));
+        // Permissions submenu page.
+        let permissions_page = GtkBox::new(Orientation::Vertical, 6);
+        permissions_page.set_size_request(POPOVER_WIDTH, -1);
+        permissions_page.add_css_class("more-options-popover-body");
+
+        let back_btn = Button::from_icon_name("go-previous-symbolic");
+        back_btn.set_has_frame(false);
+        back_btn.set_valign(Align::Center);
+        back_btn.set_tooltip_text(Some("Back"));
+        back_btn.add_css_class("more-options-back-btn");
+        {
+            let stack = stack.clone();
+            back_btn.connect_clicked(move |_| {
+                stack.set_visible_child_name("main");
+            });
+        }
+
+        let submenu_title = Label::new(Some("Permissions"));
+        submenu_title.set_xalign(0.0);
+        submenu_title.add_css_class("more-options-submenu-title");
+
+        let permissions_site_label = Label::new(None);
+        permissions_site_label.set_xalign(0.0);
+        permissions_site_label.set_ellipsize(pango::EllipsizeMode::End);
+        permissions_site_label.add_css_class("more-options-row-subtitle");
+
+        let header_text = GtkBox::new(Orientation::Vertical, 0);
+        header_text.set_hexpand(true);
+        header_text.set_valign(Align::Center);
+        header_text.append(&submenu_title);
+        header_text.append(&permissions_site_label);
+
+        let submenu_header = GtkBox::new(Orientation::Horizontal, 6);
+        submenu_header.set_valign(Align::Center);
+        submenu_header.append(&back_btn);
+        submenu_header.append(&header_text);
+        permissions_page.append(&submenu_header);
+
+        let sub_sep = Separator::new(Orientation::Horizontal);
+        sub_sep.add_css_class("more-options-sep");
+        permissions_page.append(&sub_sep);
+
+        let list_box = GtkBox::new(Orientation::Vertical, 2);
+        list_box.add_css_class("more-options-perm-list");
+
+        let mut dropdowns = Vec::with_capacity(PermissionKind::ALL.len());
+        for &kind in PermissionKind::ALL {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.set_valign(Align::Center);
+            row.add_css_class("more-options-perm-row");
+
+            let icon = Image::from_icon_name(kind.icon_name());
+            icon.set_pixel_size(15);
+            icon.set_valign(Align::Center);
+            icon.add_css_class("more-options-perm-icon");
+
+            let label = Label::new(Some(kind.label()));
+            label.set_xalign(0.0);
+            label.set_hexpand(true);
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.add_css_class("more-options-perm-label");
+
+            let dropdown = DropDown::from_strings(&["Ask", "Allow", "Block"]);
+            dropdown.set_valign(Align::Center);
+            dropdown.add_css_class("more-options-perm-dropdown");
+
+            {
+                let current_origin = current_origin.clone();
+                let suppress_updates = suppress_updates.clone();
+                let on_set_permission = on_set_permission.clone();
+                dropdown.connect_selected_notify(move |dd| {
+                    if suppress_updates.get() {
+                        return;
+                    }
+                    let Some(origin) = current_origin.borrow().clone() else {
+                        return;
+                    };
+                    let decision = PermissionDecision::from_dropdown_index(dd.selected());
+                    on_set_permission(&origin, kind, decision);
+                });
+            }
+
+            row.append(&icon);
+            row.append(&label);
+            row.append(&dropdown);
+            list_box.append(&row);
+            dropdowns.push((kind, dropdown));
+        }
+
+        let scrolled = ScrolledWindow::new();
+        scrolled.set_policy(PolicyType::Never, PolicyType::Automatic);
+        scrolled.set_propagate_natural_height(true);
+        scrolled.set_max_content_height(PERMISSIONS_MAX_HEIGHT);
+        scrolled.set_child(Some(&list_box));
+        permissions_page.append(&scrolled);
+
+        let permission_dropdowns = Rc::new(dropdowns);
+        // Update the main-page summary whenever any dropdown changes.
+        for (_, dropdown) in permission_dropdowns.iter() {
+            let dropdowns_weak = Rc::downgrade(&permission_dropdowns);
+            let subtitle = permissions_row_subtitle.clone();
+            let suppress_updates = suppress_updates.clone();
+            dropdown.connect_selected_notify(move |_| {
+                if suppress_updates.get() {
+                    return;
+                }
+                if let Some(dds) = dropdowns_weak.upgrade() {
+                    subtitle.set_text(&summarize_dropdowns(&dds));
+                }
+            });
+        }
+
+        stack.add_named(&main_page, Some("main"));
+        stack.add_named(&permissions_page, Some("permissions"));
+        stack.set_visible_child_name("main");
 
         Self {
             popover,
             animator,
+            stack,
+            permissions_row_btn,
+            permissions_row_subtitle,
+            permissions_site_label,
+            permission_dropdowns,
+            current_origin,
+            suppress_updates,
             settings_section,
             dev_mode_btn,
             security_pill,
@@ -183,6 +393,8 @@ impl MoreOptionsPopover {
         position: PositionType,
         security: &PageSecurity,
         show_dev_mode: bool,
+        origin: Option<&str>,
+        saved_permissions: &HashMap<PermissionKind, PermissionDecision>,
     ) {
         let anchor_widget = anchor.as_ref();
         if self.popover.parent().as_ref() != Some(anchor_widget) {
@@ -192,9 +404,11 @@ impl MoreOptionsPopover {
             self.popover.set_parent(anchor_widget);
         }
         self.popover.set_position(position);
-        self.settings_section.set_visible(show_dev_mode);
+        self.stack.set_visible_child_name("main");
+        self.settings_section.set_visible(true);
         self.dev_mode_btn.set_visible(show_dev_mode);
         self.update_security(security);
+        self.update_permissions(origin, saved_permissions);
         self.animator.popup();
     }
 
@@ -202,6 +416,39 @@ impl MoreOptionsPopover {
         if self.popover.parent().is_some() {
             self.popover.unparent();
         }
+    }
+
+    fn update_permissions(
+        &self,
+        origin: Option<&str>,
+        saved_permissions: &HashMap<PermissionKind, PermissionDecision>,
+    ) {
+        *self.current_origin.borrow_mut() = origin.map(|s| s.to_string());
+        self.suppress_updates.set(true);
+
+        if let Some(orig) = origin {
+            self.permissions_row_btn.set_sensitive(true);
+            self.permissions_site_label.set_text(display_origin(orig));
+            for (kind, dropdown) in self.permission_dropdowns.iter() {
+                let decision = saved_permissions
+                    .get(kind)
+                    .copied()
+                    .unwrap_or(PermissionDecision::Ask);
+                dropdown.set_selected(decision.to_dropdown_index());
+            }
+            self.permissions_row_subtitle
+                .set_text(&summarize_permissions(saved_permissions));
+        } else {
+            self.permissions_row_btn.set_sensitive(false);
+            self.permissions_site_label.set_text("");
+            for (_, dropdown) in self.permission_dropdowns.iter() {
+                dropdown.set_selected(PermissionDecision::Ask.to_dropdown_index());
+            }
+            self.permissions_row_subtitle
+                .set_text("Not available for this page");
+        }
+
+        self.suppress_updates.set(false);
     }
 
     fn update_security(&self, security: &PageSecurity) {
@@ -214,5 +461,40 @@ impl MoreOptionsPopover {
         self.security_label.set_text(security.label());
         self.security_pill
             .set_tooltip_text(Some(&security.tooltip()));
+    }
+}
+
+fn summarize_permissions(saved: &HashMap<PermissionKind, PermissionDecision>) -> String {
+    let mut allowed = 0usize;
+    let mut denied = 0usize;
+    for decision in saved.values() {
+        match decision {
+            PermissionDecision::Allow => allowed += 1,
+            PermissionDecision::Deny => denied += 1,
+            PermissionDecision::Ask => {}
+        }
+    }
+    format_permission_summary(allowed, denied)
+}
+
+fn summarize_dropdowns(dropdowns: &[(PermissionKind, DropDown)]) -> String {
+    let mut allowed = 0usize;
+    let mut denied = 0usize;
+    for (_, dd) in dropdowns {
+        match PermissionDecision::from_dropdown_index(dd.selected()) {
+            PermissionDecision::Allow => allowed += 1,
+            PermissionDecision::Deny => denied += 1,
+            PermissionDecision::Ask => {}
+        }
+    }
+    format_permission_summary(allowed, denied)
+}
+
+fn format_permission_summary(allowed: usize, denied: usize) -> String {
+    match (allowed, denied) {
+        (0, 0) => "Ask when requested".to_string(),
+        (a, 0) => format!("{a} allowed"),
+        (0, d) => format!("{d} blocked"),
+        (a, d) => format!("{a} allowed, {d} blocked"),
     }
 }

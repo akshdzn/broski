@@ -10,11 +10,15 @@ use gtk4::{
 use webkit6::prelude::*;
 use webkit6::{
     FindOptions, LoadEvent, NavigationAction, NavigationPolicyDecision, NavigationType,
-    PolicyDecisionType, PrintOperation, Settings as WebKitSettings, WebView,
+    PermissionRequest, PolicyDecisionType, PrintOperation, Settings as WebKitSettings, WebView,
 };
 
 use crate::browser::downloads::DownloadManager;
 use crate::browser::favicon;
+use crate::browser::permissions::{
+    PermissionDecision, PermissionKind, classify_permission_request, normalize_origin,
+    normalize_security_origin, permission_request_detail,
+};
 use crate::db::Database;
 use crate::ui::downloads_page::{DOWNLOADS_PAGE_URL, DownloadsPage};
 
@@ -472,6 +476,9 @@ pub fn connect_middle_click_new_tab(web_view: &WebView, on_open_new_tab: Rc<dyn 
     });
 }
 
+pub type PermissionRequestCallback =
+    Rc<dyn Fn(u64, String, Vec<PermissionKind>, Option<String>, PermissionRequest)>;
+
 /// Callbacks from a `BrowserTab` to the owning `BrowserWindow`.
 pub struct TabCallbacks {
     pub on_activate: Rc<dyn Fn(u64)>,
@@ -481,6 +488,7 @@ pub struct TabCallbacks {
     pub on_create_web_view: CreateWebViewCallback,
     pub on_fullscreen_changed: Rc<dyn Fn(u64, bool)>,
     pub on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
+    pub on_permission_request: PermissionRequestCallback,
 }
 
 /// Represents one browser tab: its `content_stack` (`WebView` + native `broski://` pages),
@@ -914,6 +922,81 @@ impl BrowserTab {
             let on_close = callbacks.on_close.clone();
             web_view.connect_close(move |_| {
                 on_close(id);
+            });
+        }
+
+        // Site permission requests (microphone, camera, screen sharing, geolocation, etc.).
+        {
+            let db = db.clone();
+            let on_permission_request = callbacks.on_permission_request.clone();
+            web_view.connect_permission_request(move |wv, request| {
+                let kinds = classify_permission_request(request);
+                if kinds.is_empty() {
+                    return false;
+                }
+                let origin = wv
+                    .uri()
+                    .and_then(|u| normalize_origin(u.as_str()))
+                    .unwrap_or_else(|| "This site".to_string());
+
+                // Check saved decisions when we have a valid normalized origin.
+                if origin != "This site" {
+                    let mut all_allowed = true;
+                    let mut any_denied = false;
+                    for kind in &kinds {
+                        let decision = db
+                            .get_site_permission(&origin, kind.as_str())
+                            .ok()
+                            .flatten()
+                            .map(|s| PermissionDecision::from_str_lossy(&s))
+                            .unwrap_or(PermissionDecision::Ask);
+                        match decision {
+                            PermissionDecision::Allow => {}
+                            PermissionDecision::Deny => {
+                                any_denied = true;
+                                all_allowed = false;
+                            }
+                            PermissionDecision::Ask => {
+                                all_allowed = false;
+                            }
+                        }
+                    }
+                    if any_denied {
+                        request.deny();
+                        return true;
+                    }
+                    if all_allowed {
+                        request.allow();
+                        return true;
+                    }
+                }
+
+                let detail = permission_request_detail(request);
+                on_permission_request(id, origin, kinds, detail, request.clone());
+                true
+            });
+        }
+
+        // Answer WebKit Permissions API queries (navigator.permissions.query).
+        {
+            let db = db.clone();
+            web_view.connect_query_permission_state(move |_, query| {
+                let Some(name) = query.name() else {
+                    return false;
+                };
+                let Some(kind) = PermissionKind::from_webkit_query_name(name.as_str()) else {
+                    return false;
+                };
+                let origin = query
+                    .security_origin()
+                    .and_then(|o| normalize_security_origin(&o));
+                let decision = origin
+                    .as_deref()
+                    .and_then(|orig| db.get_site_permission(orig, kind.as_str()).ok().flatten())
+                    .map(|s| PermissionDecision::from_str_lossy(&s))
+                    .unwrap_or(PermissionDecision::Ask);
+                query.finish(decision.to_webkit_state());
+                true
             });
         }
 

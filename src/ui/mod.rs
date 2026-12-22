@@ -4,6 +4,7 @@ pub mod downloads_page;
 pub mod downloads_popover;
 pub mod find_bar;
 pub mod more_options_popover;
+pub mod permission_prompt;
 pub mod popover_anim;
 pub mod popup;
 pub mod side_panel;

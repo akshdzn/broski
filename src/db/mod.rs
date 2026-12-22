@@ -90,6 +90,14 @@ impl Database {
                 is_active INTEGER NOT NULL DEFAULT 0,
                 position  INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS site_permissions (
+                origin     TEXT NOT NULL,
+                permission TEXT NOT NULL,
+                decision   TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (origin, permission)
+            );
             ",
         )
     }
@@ -554,6 +562,58 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_site_permission(
+        &self,
+        origin: &str,
+        permission: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT decision FROM site_permissions WHERE origin = ?1 AND permission = ?2",
+        )?;
+        let mut rows = stmt.query_map(params![origin, permission], |row| row.get(0))?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set_site_permission(
+        &self,
+        origin: &str,
+        permission: &str,
+        decision: &str,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "INSERT INTO site_permissions (origin, permission, decision, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(origin, permission)
+             DO UPDATE SET decision = excluded.decision, updated_at = excluded.updated_at",
+            params![origin, permission, decision, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_site_permission(&self, origin: &str, permission: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        conn.execute(
+            "DELETE FROM site_permissions WHERE origin = ?1 AND permission = ?2",
+            params![origin, permission],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_site_permissions(&self, origin: &str) -> rusqlite::Result<Vec<(String, String)>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare(
+            "SELECT permission, decision FROM site_permissions WHERE origin = ?1",
+        )?;
+        let rows = stmt.query_map(params![origin], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
     pub fn has_downloads(&self) -> rusqlite::Result<bool> {
         let conn = self.conn.borrow();
         let count: i64 =
@@ -807,5 +867,37 @@ mod tests {
 
         db.clear_session_tabs().unwrap();
         assert!(db.load_session_tabs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn site_permissions_crud() {
+        let db = Database::open_in_memory().unwrap();
+        let origin = "https://meet.example.com";
+        assert_eq!(db.get_site_permission(origin, "microphone").unwrap(), None);
+
+        db.set_site_permission(origin, "microphone", "allow")
+            .unwrap();
+        db.set_site_permission(origin, "camera", "deny").unwrap();
+        assert_eq!(
+            db.get_site_permission(origin, "microphone").unwrap(),
+            Some("allow".to_string())
+        );
+        assert_eq!(
+            db.get_site_permission(origin, "camera").unwrap(),
+            Some("deny".to_string())
+        );
+        assert_eq!(db.list_site_permissions(origin).unwrap().len(), 2);
+
+        // Update existing decision
+        db.set_site_permission(origin, "camera", "allow").unwrap();
+        assert_eq!(
+            db.get_site_permission(origin, "camera").unwrap(),
+            Some("allow".to_string())
+        );
+
+        // Delete reverts to None (Ask)
+        db.delete_site_permission(origin, "microphone").unwrap();
+        assert_eq!(db.get_site_permission(origin, "microphone").unwrap(), None);
+        assert_eq!(db.list_site_permissions(origin).unwrap().len(), 1);
     }
 }

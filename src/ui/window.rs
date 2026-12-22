@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
@@ -16,6 +17,7 @@ use crate::browser::autocomplete::{
     fetch_search_suggestions_sync, should_fetch_remote_suggestions,
 };
 use crate::browser::downloads::DownloadManager;
+use crate::browser::permissions::{PermissionDecision, PermissionKind, normalize_origin};
 use crate::browser::tab::{
     BrowserTab, FindState, PageSecurity, TabCallbacks, format_zoom_percent, is_default_zoom,
 };
@@ -27,6 +29,7 @@ use crate::ui::downloads_page::DOWNLOADS_PAGE_URL;
 use crate::ui::downloads_popover::DownloadsPopover;
 use crate::ui::find_bar::FindBar;
 use crate::ui::more_options_popover::MoreOptionsPopover;
+use crate::ui::permission_prompt::PermissionPromptPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
 use crate::ui::side_panel::{SidePanel, apply_theme, ensure_private_css_installed};
 use crate::ui::tab_sidebar::{TabSidebar, attach_new_tab_context_menu};
@@ -305,6 +308,79 @@ button.more-options-quick-btn:active {
 }
 .more-options-security-pill.security-neutral {
     opacity: 0.8;
+}
+.more-options-chevron {
+    opacity: 0.55;
+}
+.more-options-back-btn {
+    padding: 4px;
+    min-width: 28px;
+    min-height: 28px;
+    border-radius: 999px;
+}
+.more-options-back-btn:hover {
+    background-color: alpha(@window_fg_color, 0.10);
+}
+.more-options-submenu-title {
+    font-weight: 700;
+    font-size: 0.95em;
+}
+.more-options-perm-list {
+    padding: 2px 0;
+}
+.more-options-perm-row {
+    padding: 4px 4px;
+    border-radius: 8px;
+}
+.more-options-perm-row:hover {
+    background-color: alpha(@window_fg_color, 0.06);
+}
+.more-options-perm-icon {
+    opacity: 0.8;
+}
+.more-options-perm-label {
+    font-size: 0.88em;
+    font-weight: 500;
+}
+.more-options-perm-dropdown button {
+    padding: 2px 8px;
+    min-height: 26px;
+    font-size: 0.82em;
+    border-radius: 7px;
+}
+.permission-prompt-popover contents {
+    padding: 12px;
+    border-radius: 14px;
+}
+.permission-prompt-icon {
+    min-width: 36px;
+    min-height: 36px;
+    border-radius: 999px;
+    background-color: alpha(@accent_bg_color, 0.20);
+    color: @accent_color;
+}
+.permission-prompt-origin {
+    font-weight: 700;
+    font-size: 0.92em;
+}
+.permission-prompt-message {
+    font-size: 0.88em;
+    opacity: 0.88;
+}
+.permission-prompt-detail {
+    font-size: 0.82em;
+    opacity: 0.72;
+}
+.permission-prompt-remember {
+    font-size: 0.84em;
+    opacity: 0.85;
+}
+.permission-btn-deny,
+.permission-btn-allow {
+    min-height: 30px;
+    padding: 2px 14px;
+    border-radius: 8px;
+    font-weight: 600;
 }
 .autocomplete-popover contents {
     padding: 4px;
@@ -627,6 +703,7 @@ pub struct BrowserWindow {
     downloads_popover: DownloadsPopover,
     more_options_btn: Button,
     more_options_popover: MoreOptionsPopover,
+    permission_prompt: PermissionPromptPopover,
     find_bar: FindBar,
     url_entry: Entry,
     url_overlay: Overlay,
@@ -703,6 +780,8 @@ impl BrowserWindow {
         let webkit_settings = WebKitSettings::new();
         webkit_settings.set_enable_javascript(initial_settings.enable_javascript);
         webkit_settings.set_enable_developer_extras(initial_settings.enable_developer_extras);
+        webkit_settings.set_enable_media_stream(true);
+        webkit_settings.set_enable_webrtc(true);
 
         if !is_private
             && let Some(session) = webkit6::NetworkSession::default()
@@ -857,7 +936,39 @@ impl BrowserWindow {
                     }
                 })
             },
+            {
+                let db = db.clone();
+                Rc::new(move |origin, kind, decision| {
+                    let res = match decision {
+                        PermissionDecision::Ask => {
+                            db.delete_site_permission(origin, kind.as_str())
+                        }
+                        PermissionDecision::Allow | PermissionDecision::Deny => {
+                            db.set_site_permission(origin, kind.as_str(), decision.as_str())
+                        }
+                    };
+                    if let Err(err) = res {
+                        eprintln!("Failed to save site permission: {err}");
+                    }
+                })
+            },
         );
+
+        let permission_prompt = PermissionPromptPopover::new(is_private, {
+            let db = db.clone();
+            Rc::new(move |origin, kinds, decision, remember| {
+                if !remember || origin == "This site" {
+                    return;
+                }
+                for kind in kinds {
+                    if let Err(err) =
+                        db.set_site_permission(origin, kind.as_str(), decision.as_str())
+                    {
+                        eprintln!("Failed to persist site permission: {err}");
+                    }
+                }
+            })
+        });
 
         let find_bar = FindBar::new(
             {
@@ -1162,6 +1273,7 @@ impl BrowserWindow {
             downloads_popover,
             more_options_btn,
             more_options_popover,
+            permission_prompt,
             find_bar,
             url_entry,
             url_overlay,
@@ -1351,6 +1463,7 @@ impl BrowserWindow {
         self.autocomplete.hide();
         self.downloads_popover.unparent();
         self.more_options_popover.unparent();
+        self.permission_prompt.unparent();
         let is_vertical = mode == TabLayoutMode::Vertical;
         if is_vertical {
             self.tab_bar_row.set_visible(false);
@@ -1466,6 +1579,7 @@ impl BrowserWindow {
             self.autocomplete.hide();
             self.downloads_popover.unparent();
             self.more_options_popover.unparent();
+            self.permission_prompt.unparent();
             self.window.add_css_class("fullscreen-window");
             self.stack.add_css_class("fullscreen-stack");
             self.header_bar.set_visible(false);
@@ -1748,20 +1862,39 @@ impl BrowserWindow {
         {
             let b = self.clone();
             self.more_options_btn.connect_clicked(move |btn| {
-                let security = b
+                let (security, origin) = b
                     .active_tab_id
                     .get()
                     .and_then(|id| {
-                        b.tabs
-                            .borrow()
-                            .iter()
-                            .find(|t| t.id == id)
-                            .map(|t| t.security_status())
+                        b.tabs.borrow().iter().find(|t| t.id == id).map(|t| {
+                            let origin = t
+                                .current_uri()
+                                .and_then(|u| normalize_origin(&u));
+                            (t.security_status(), origin)
+                        })
                     })
-                    .unwrap_or(PageSecurity::Unknown);
+                    .unwrap_or((PageSecurity::Unknown, None));
+                let mut saved_permissions: HashMap<PermissionKind, PermissionDecision> =
+                    HashMap::new();
+                if let Some(orig) = origin.as_deref()
+                    && let Ok(rows) = b.db.list_site_permissions(orig)
+                {
+                    for (perm, dec) in rows {
+                        if let Some(kind) = PermissionKind::from_str_exact(&perm) {
+                            saved_permissions
+                                .insert(kind, PermissionDecision::from_str_lossy(&dec));
+                        }
+                    }
+                }
                 let show_dev_mode = b.webkit_settings.enables_developer_extras();
-                b.more_options_popover
-                    .open_for(btn, PositionType::Bottom, &security, show_dev_mode);
+                b.more_options_popover.open_for(
+                    btn,
+                    PositionType::Bottom,
+                    &security,
+                    show_dev_mode,
+                    origin.as_deref(),
+                    &saved_permissions,
+                );
             });
         }
 
@@ -1987,6 +2120,22 @@ impl BrowserWindow {
                     }
                 })
             },
+            on_permission_request: {
+                let b = self.clone();
+                Rc::new(move |tab_id, origin, kinds, detail, request| {
+                    if b.active_tab_id.get() != Some(tab_id) {
+                        b.activate_tab(tab_id);
+                    }
+                    b.permission_prompt.enqueue(
+                        &b.more_options_btn,
+                        tab_id,
+                        origin,
+                        kinds,
+                        detail,
+                        request,
+                    );
+                })
+            },
         }
     }
 
@@ -2195,6 +2344,7 @@ impl BrowserWindow {
         };
 
         let removed = tabs.remove(idx);
+        self.permission_prompt.cancel_for_tab(id);
         if !self.is_private
             && let Some(url) = removed.current_uri().filter(|u| !u.is_empty())
         {
