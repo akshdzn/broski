@@ -27,6 +27,7 @@ struct DownloadManagerInner {
     cancelled_ids: HashSet<i64>,
     failed_or_stopped: HashSet<i64>,
     open_when_done: HashSet<i64>,
+    save_as_destinations: HashMap<String, PathBuf>,
     listeners: Vec<Rc<dyn Fn()>>,
 }
 
@@ -45,6 +46,7 @@ impl DownloadManager {
                 cancelled_ids: HashSet::new(),
                 failed_or_stopped: HashSet::new(),
                 open_when_done: HashSet::new(),
+                save_as_destinations: HashMap::new(),
                 listeners: Vec::new(),
             })),
         };
@@ -62,6 +64,7 @@ impl DownloadManager {
                 cancelled_ids: HashSet::new(),
                 failed_or_stopped: HashSet::new(),
                 open_when_done: HashSet::new(),
+                save_as_destinations: HashMap::new(),
                 listeners: Vec::new(),
             })),
         };
@@ -96,6 +99,13 @@ impl DownloadManager {
         self.inner.borrow().open_when_done.contains(&id)
     }
 
+    pub fn queue_save_as_destination(&self, url: &str, path: PathBuf) {
+        self.inner
+            .borrow_mut()
+            .save_as_destinations
+            .insert(url.to_string(), path);
+    }
+
     fn attach_to_session(&self, session: &NetworkSession) {
         let dm = self.clone();
         session.connect_download_started(move |_, download| {
@@ -118,10 +128,23 @@ impl DownloadManager {
             let id_cell = id_cell.clone();
             let url_clone = url.clone();
             download.connect_decide_destination(move |dl, suggested_filename| {
-                let downloads_dir = default_downloads_dir();
-                let _ = fs::create_dir_all(&downloads_dir);
+                let queued_path = dm
+                    .inner
+                    .borrow_mut()
+                    .save_as_destinations
+                    .remove(&url_clone);
 
-                let final_path = unique_destination_path(&downloads_dir, suggested_filename);
+                let final_path = if let Some(chosen_path) = queued_path {
+                    if let Some(parent) = chosen_path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    chosen_path
+                } else {
+                    let downloads_dir = default_downloads_dir();
+                    let _ = fs::create_dir_all(&downloads_dir);
+                    unique_destination_path(&downloads_dir, suggested_filename)
+                };
+
                 let filename = final_path
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -363,6 +386,18 @@ fn launch_path(path: &Path) {
     let uri = file.uri();
     if gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>).is_err() {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// Extracts a reasonable default filename from a URL for "Save As" dialogs.
+pub fn suggested_filename_from_url(url: &str) -> String {
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let without_query = without_frag.split('?').next().unwrap_or(without_frag);
+    let segment = without_query.rsplit('/').next().unwrap_or("").trim();
+    if segment.is_empty() || segment.starts_with("data:") {
+        "image".to_string()
+    } else {
+        segment.replace("%20", " ")
     }
 }
 

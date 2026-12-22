@@ -2359,7 +2359,7 @@ impl BrowserWindow {
             let win_weak = self.window.downgrade();
             let target = target.clone();
             child_wv.connect_ready_to_show(move |wv| {
-                if matches!(*target.borrow(), ChildViewTarget::Closed) {
+                if !matches!(*target.borrow(), ChildViewTarget::Pending) {
                     return;
                 }
                 let Some(parent_window) = win_weak.upgrade() else {

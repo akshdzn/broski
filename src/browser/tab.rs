@@ -9,11 +9,14 @@ use gtk4::{
 };
 use webkit6::prelude::*;
 use webkit6::{
-    FindOptions, LoadEvent, NavigationAction, NavigationPolicyDecision, NavigationType,
-    PermissionRequest, PolicyDecisionType, PrintOperation, Settings as WebKitSettings, WebView,
+    ContextMenuAction, ContextMenuItem, FindOptions, LoadEvent, NavigationAction,
+    NavigationPolicyDecision, NavigationType, PermissionRequest, PolicyDecisionType,
+    PrintOperation, Settings as WebKitSettings, WebView,
 };
 
-use crate::browser::downloads::DownloadManager;
+use crate::browser::downloads::{
+    DownloadManager, default_downloads_dir, suggested_filename_from_url,
+};
 use crate::browser::favicon;
 use crate::browser::permissions::{
     PermissionDecision, PermissionKind, classify_permission_request, normalize_origin,
@@ -475,6 +478,146 @@ pub fn connect_middle_click_new_tab(web_view: &WebView, on_open_new_tab: Rc<dyn 
     });
 }
 
+/// Customizes the WebKit context menu with "Open Link in New Tab", "Copy Link Address",
+/// "Open Image in New Tab", and "Save Image As...", while keeping native items
+/// (including "Inspect Element").
+pub fn connect_context_menu(
+    web_view: &WebView,
+    download_manager: DownloadManager,
+    on_open_new_tab: Rc<dyn Fn(&str)>,
+) {
+    web_view.connect_context_menu(move |wv, context_menu, hit_test_result| {
+        // Remove built-in equivalents for the actions we replace.
+        let to_remove: Vec<ContextMenuItem> = context_menu
+            .items()
+            .into_iter()
+            .filter(|item| {
+                matches!(
+                    item.stock_action(),
+                    ContextMenuAction::OpenLinkInNewWindow
+                        | ContextMenuAction::CopyLinkToClipboard
+                        | ContextMenuAction::OpenImageInNewWindow
+                        | ContextMenuAction::DownloadImageToDisk
+                )
+            })
+            .collect();
+        for item in to_remove {
+            context_menu.remove(&item);
+        }
+
+        let mut custom_items: Vec<ContextMenuItem> = Vec::new();
+
+        if hit_test_result.context_is_link()
+            && let Some(link_uri) = hit_test_result.link_uri().filter(|u| !u.is_empty())
+        {
+            let link_str = link_uri.to_string();
+
+            let open_action = gio::SimpleAction::new("open-link-new-tab", None);
+            {
+                let on_open_new_tab = on_open_new_tab.clone();
+                let url = link_str.clone();
+                open_action.connect_activate(move |_, _| {
+                    on_open_new_tab(&url);
+                });
+            }
+            custom_items.push(ContextMenuItem::from_gaction(
+                &open_action,
+                "Open Link in New Tab",
+                None,
+            ));
+
+            let copy_action = gio::SimpleAction::new("copy-link-address", None);
+            {
+                let wv_weak = wv.downgrade();
+                let url = link_str;
+                copy_action.connect_activate(move |_, _| {
+                    if let Some(view) = wv_weak.upgrade() {
+                        view.display().clipboard().set_text(&url);
+                    }
+                });
+            }
+            custom_items.push(ContextMenuItem::from_gaction(
+                &copy_action,
+                "Copy Link Address",
+                None,
+            ));
+        }
+
+        if hit_test_result.context_is_image()
+            && let Some(image_uri) = hit_test_result.image_uri().filter(|u| !u.is_empty())
+        {
+            let img_str = image_uri.to_string();
+
+            let open_img_action = gio::SimpleAction::new("open-image-new-tab", None);
+            {
+                let on_open_new_tab = on_open_new_tab.clone();
+                let url = img_str.clone();
+                open_img_action.connect_activate(move |_, _| {
+                    on_open_new_tab(&url);
+                });
+            }
+            custom_items.push(ContextMenuItem::from_gaction(
+                &open_img_action,
+                "Open Image in New Tab",
+                None,
+            ));
+
+            let save_action = gio::SimpleAction::new("save-image-as", None);
+            {
+                let wv_weak = wv.downgrade();
+                let dm = download_manager.clone();
+                let url = img_str;
+                save_action.connect_activate(move |_, _| {
+                    let Some(view) = wv_weak.upgrade() else {
+                        return;
+                    };
+                    let parent = view.root().and_downcast::<gtk4::Window>();
+                    let initial_name = suggested_filename_from_url(&url);
+                    let dialog = gtk4::FileDialog::builder()
+                        .title("Save Image As...")
+                        .initial_name(&initial_name)
+                        .initial_folder(&gio::File::for_path(default_downloads_dir()))
+                        .build();
+
+                    let wv_weak_cb = view.downgrade();
+                    let dm_cb = dm.clone();
+                    let url_cb = url.clone();
+                    dialog.save(parent.as_ref(), gio::Cancellable::NONE, move |res| {
+                        let Ok(file) = res else {
+                            return;
+                        };
+                        let Some(path) = file.path() else {
+                            return;
+                        };
+                        dm_cb.queue_save_as_destination(&url_cb, path);
+                        if let Some(v) = wv_weak_cb.upgrade() {
+                            let _ = v.download_uri(&url_cb);
+                        }
+                    });
+                });
+            }
+            custom_items.push(ContextMenuItem::from_gaction(
+                &save_action,
+                "Save Image As...",
+                None,
+            ));
+        }
+
+        if !custom_items.is_empty() {
+            let had_existing = !context_menu.items().is_empty();
+            let custom_count = custom_items.len() as i32;
+            for (idx, item) in custom_items.into_iter().enumerate() {
+                context_menu.insert(&item, idx as i32);
+            }
+            if had_existing {
+                context_menu.insert(&ContextMenuItem::new_separator(), custom_count);
+            }
+        }
+
+        false
+    });
+}
+
 pub type PermissionRequestCallback =
     Rc<dyn Fn(u64, String, Vec<PermissionKind>, Option<String>, PermissionRequest)>;
 
@@ -553,7 +696,7 @@ impl BrowserTab {
         id: u64,
         web_view: WebView,
         db: Database,
-        _download_manager: &DownloadManager,
+        download_manager: &DownloadManager,
         is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
@@ -896,6 +1039,13 @@ impl BrowserTab {
 
         // Handle middle-clicking links by opening them in a new tab.
         connect_middle_click_new_tab(&web_view, callbacks.on_open_new_tab.clone());
+
+        // Customize right-click context menu (Open Link/Image in New Tab, Copy Link, Save Image As...).
+        connect_context_menu(
+            &web_view,
+            download_manager.clone(),
+            callbacks.on_open_new_tab.clone(),
+        );
 
         // Close the tab if the page requests window.close().
         {
