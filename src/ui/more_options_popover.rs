@@ -23,6 +23,7 @@ pub struct MoreOptionsPopover {
     popover: Popover,
     animator: PopoverAnimator,
     stack: Stack,
+    bookmark_btn: Button,
     permissions_row_btn: Button,
     permissions_row_subtitle: Label,
     permissions_site_label: Label,
@@ -40,6 +41,7 @@ impl MoreOptionsPopover {
     pub fn new(
         on_open_inspector: Rc<dyn Fn()>,
         on_find_in_page: Rc<dyn Fn()>,
+        on_toggle_bookmark: Rc<dyn Fn()>,
         on_screenshot: Rc<dyn Fn()>,
         on_print: Rc<dyn Fn()>,
         on_set_permission: SetPermissionCallback,
@@ -74,6 +76,7 @@ impl MoreOptionsPopover {
             ("camera-photo-symbolic", "Screenshot"),
             ("document-print-symbolic", "Print"),
         ];
+        let mut bookmark_btn_opt = None;
         for (icon_name, tooltip) in quick_actions {
             let btn = Button::from_icon_name(icon_name);
             btn.set_hexpand(true);
@@ -86,6 +89,13 @@ impl MoreOptionsPopover {
                     let on_find_in_page = on_find_in_page.clone();
                     animator.popdown_then(move || on_find_in_page());
                 });
+            } else if icon_name == "non-starred-symbolic" {
+                let on_toggle_bookmark = on_toggle_bookmark.clone();
+                btn.connect_clicked(move |_| {
+                    let on_toggle_bookmark = on_toggle_bookmark.clone();
+                    animator.popdown_then(move || on_toggle_bookmark());
+                });
+                bookmark_btn_opt = Some(btn.clone());
             } else if icon_name == "camera-photo-symbolic" {
                 let on_screenshot = on_screenshot.clone();
                 btn.connect_clicked(move |_| {
@@ -376,10 +386,13 @@ impl MoreOptionsPopover {
         stack.add_named(&permissions_page, Some("permissions"));
         stack.set_visible_child_name("main");
 
+        let bookmark_btn = bookmark_btn_opt.expect("bookmark quick action button");
+
         Self {
             popover,
             animator,
             stack,
+            bookmark_btn,
             permissions_row_btn,
             permissions_row_subtitle,
             permissions_site_label,
@@ -394,12 +407,14 @@ impl MoreOptionsPopover {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn open_for(
         &self,
         anchor: &impl IsA<Widget>,
         position: PositionType,
         security: &PageSecurity,
         show_dev_mode: bool,
+        is_bookmarked: bool,
         origin: Option<&str>,
         saved_permissions: &HashMap<PermissionKind, PermissionDecision>,
     ) {
@@ -414,6 +429,14 @@ impl MoreOptionsPopover {
         self.stack.set_visible_child_name("main");
         self.settings_section.set_visible(true);
         self.dev_mode_btn.set_visible(show_dev_mode);
+        self.bookmark_btn.set_sensitive(true);
+        if is_bookmarked {
+            self.bookmark_btn.set_icon_name("starred-symbolic");
+            self.bookmark_btn.set_tooltip_text(Some("Remove Bookmark"));
+        } else {
+            self.bookmark_btn.set_icon_name("non-starred-symbolic");
+            self.bookmark_btn.set_tooltip_text(Some("Bookmark"));
+        }
         self.update_security(security);
         self.update_permissions(origin, saved_permissions);
         self.animator.popup();

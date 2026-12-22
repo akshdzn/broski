@@ -764,6 +764,7 @@ type NewPrivateTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
 type OpenInspectorCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindInPageCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type ToggleBookmarkCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type ScreenshotCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type PrintCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindQueryCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
@@ -999,6 +1000,7 @@ impl BrowserWindow {
         let new_private_tab_cb: NewPrivateTabCallback = Rc::new(RefCell::new(None));
         let open_inspector_cb: OpenInspectorCallback = Rc::new(RefCell::new(None));
         let find_in_page_cb: FindInPageCallback = Rc::new(RefCell::new(None));
+        let toggle_bookmark_cb: ToggleBookmarkCallback = Rc::new(RefCell::new(None));
         let screenshot_cb: ScreenshotCallback = Rc::new(RefCell::new(None));
         let print_cb: PrintCallback = Rc::new(RefCell::new(None));
         let find_query_cb: FindQueryCallback = Rc::new(RefCell::new(None));
@@ -1019,6 +1021,14 @@ impl BrowserWindow {
                 let find_in_page_cb = find_in_page_cb.clone();
                 Rc::new(move || {
                     if let Some(cb) = find_in_page_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let toggle_bookmark_cb = toggle_bookmark_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = toggle_bookmark_cb.borrow().as_ref() {
                         cb();
                     }
                 })
@@ -1471,6 +1481,12 @@ impl BrowserWindow {
             let b = browser.clone();
             *find_in_page_cb.borrow_mut() = Some(Rc::new(move || {
                 b.open_find_bar();
+            }));
+        }
+        {
+            let b = browser.clone();
+            *toggle_bookmark_cb.borrow_mut() = Some(Rc::new(move || {
+                b.toggle_active_bookmark();
             }));
         }
         {
@@ -2039,11 +2055,17 @@ impl BrowserWindow {
                     }
                 }
                 let show_dev_mode = b.webkit_settings.enables_developer_extras();
+                let current_uri = b.active_tab_uri().unwrap_or_default();
+                let can_bookmark =
+                    !current_uri.is_empty() && !current_uri.starts_with("broski://");
+                let is_bookmarked = can_bookmark
+                    && b.db.is_bookmarked(&current_uri).unwrap_or(false);
                 b.more_options_popover.open_for(
                     btn,
                     PositionType::Bottom,
                     &security,
                     show_dev_mode,
+                    is_bookmarked,
                     origin.as_deref(),
                     &saved_permissions,
                 );
@@ -2572,6 +2594,42 @@ impl BrowserWindow {
         self.with_active_tab(|t| {
             overlay.open(&t.web_view, &window);
         });
+    }
+
+    fn active_tab_uri(&self) -> Option<String> {
+        let active_id = self.active_tab_id.get()?;
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|t| t.id == active_id)
+            .and_then(|t| t.current_uri())
+    }
+
+    fn toggle_active_bookmark(&self) {
+        let info = self.active_tab_id.get().and_then(|active_id| {
+            self.tabs
+                .borrow()
+                .iter()
+                .find(|t| t.id == active_id)
+                .and_then(|t| Some((t.current_uri()?, t.display_title())))
+        });
+        let Some((url, title)) = info else {
+            return;
+        };
+        if url.is_empty() || url.starts_with("broski://") {
+            return;
+        }
+        let already = self.db.is_bookmarked(&url).unwrap_or(false);
+        let res = if already {
+            self.db.remove_bookmark_by_url(&url).map(|_| ())
+        } else {
+            self.db.add_bookmark(&url, &title).map(|_| ())
+        };
+        if let Err(err) = res {
+            eprintln!("Failed to update bookmark: {err}");
+            return;
+        }
+        self.library_sidebar.refresh_bookmarks();
     }
 
     fn close_find_bar(&self) {

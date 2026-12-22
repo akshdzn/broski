@@ -98,6 +98,15 @@ impl Database {
                 updated_at INTEGER NOT NULL,
                 PRIMARY KEY (origin, permission)
             );
+
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                url        TEXT NOT NULL UNIQUE,
+                title      TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bookmarks_created_at
+                ON bookmarks(created_at DESC, id DESC);
             ",
         )
     }
@@ -614,6 +623,89 @@ impl Database {
         rows.collect()
     }
 
+    pub fn is_bookmarked(&self, url: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.borrow();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM bookmarks WHERE url = ?1",
+            params![url],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn add_bookmark(&self, url: &str, title: &str) -> rusqlite::Result<i64> {
+        let conn = self.conn.borrow();
+        let now = Self::now_unix_secs();
+        conn.execute(
+            "INSERT INTO bookmarks (url, title, created_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(url) DO UPDATE SET title = excluded.title",
+            params![url, title, now],
+        )?;
+        let id: i64 =
+            conn.query_row("SELECT id FROM bookmarks WHERE url = ?1", params![url], |row| {
+                row.get(0)
+            })?;
+        Ok(id)
+    }
+
+    pub fn remove_bookmark_by_url(&self, url: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.borrow();
+        let removed = conn.execute("DELETE FROM bookmarks WHERE url = ?1", params![url])?;
+        Ok(removed > 0)
+    }
+
+    pub fn delete_bookmark(&self, id: i64) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_bookmarks(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<crate::db::models::BookmarkEntry>> {
+        let conn = self.conn.borrow();
+        let trimmed = query.trim();
+        let limit = limit as i64;
+        if trimmed.is_empty() {
+            let mut stmt = conn.prepare(
+                "SELECT id, url, title, created_at
+                 FROM bookmarks
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], |row| {
+                Ok(crate::db::models::BookmarkEntry {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?;
+            rows.collect()
+        } else {
+            let pattern = format!("%{trimmed}%");
+            let mut stmt = conn.prepare(
+                "SELECT id, url, title, created_at
+                 FROM bookmarks
+                 WHERE title LIKE ?1 OR url LIKE ?1
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pattern, limit], |row| {
+                Ok(crate::db::models::BookmarkEntry {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    title: row.get(2)?,
+                    created_at: row.get(3)?,
+                })
+            })?;
+            rows.collect()
+        }
+    }
+
     pub fn has_downloads(&self) -> rusqlite::Result<bool> {
         let conn = self.conn.borrow();
         let count: i64 =
@@ -899,5 +991,36 @@ mod tests {
         db.delete_site_permission(origin, "microphone").unwrap();
         assert_eq!(db.get_site_permission(origin, "microphone").unwrap(), None);
         assert_eq!(db.list_site_permissions(origin).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn bookmarks_crud_and_search() {
+        let db = Database::open_in_memory().unwrap();
+        let url1 = "https://example.com/docs";
+        let url2 = "https://rust-lang.org/";
+
+        assert!(!db.is_bookmarked(url1).unwrap());
+        let id1 = db.add_bookmark(url1, "Example Docs").unwrap();
+        let _id2 = db.add_bookmark(url2, "Rust Programming").unwrap();
+        assert!(db.is_bookmarked(url1).unwrap());
+        assert_eq!(db.list_bookmarks("", 50).unwrap().len(), 2);
+
+        // Re-adding updates the title without duplicating.
+        db.add_bookmark(url1, "Updated Docs").unwrap();
+        let all = db.list_bookmarks("", 50).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|b| b.url == url1 && b.title == "Updated Docs"));
+
+        // Search filters by title or URL.
+        let filtered = db.list_bookmarks("rust", 50).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].url, url2);
+
+        // Delete by ID and by URL.
+        db.delete_bookmark(id1).unwrap();
+        assert!(!db.is_bookmarked(url1).unwrap());
+        assert!(db.remove_bookmark_by_url(url2).unwrap());
+        assert!(!db.remove_bookmark_by_url(url2).unwrap());
+        assert!(db.list_bookmarks("", 50).unwrap().is_empty());
     }
 }

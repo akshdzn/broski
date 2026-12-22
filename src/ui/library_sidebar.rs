@@ -90,6 +90,7 @@ pub struct LibrarySidebar {
     is_open: Rc<Cell<bool>>,
     is_vertical: Rc<Cell<bool>>,
     refresh_history: Rc<dyn Fn()>,
+    refresh_bookmarks: Rc<dyn Fn()>,
     refresh_downloads: Rc<dyn Fn()>,
     on_open_changed: Rc<dyn Fn(bool)>,
 }
@@ -204,11 +205,12 @@ impl LibrarySidebar {
         let (history_page, refresh_history): (GtkBox, Rc<dyn Fn()>) = if is_private {
             (Self::build_private_history_page(), Rc::new(|| {}))
         } else {
-            Self::build_history_page(db.clone(), on_open_url)
+            Self::build_history_page(db.clone(), on_open_url.clone())
         };
         stack.add_named(&history_page, Some(LibrarySection::History.as_str()));
 
-        let bookmarks_page = Self::build_bookmarks_placeholder();
+        let (bookmarks_page, refresh_bookmarks) =
+            Self::build_bookmarks_page(db.clone(), on_open_url);
         stack.add_named(&bookmarks_page, Some(LibrarySection::Bookmarks.as_str()));
 
         let (downloads_page, refresh_downloads) = Self::build_downloads_page(download_manager);
@@ -232,6 +234,7 @@ impl LibrarySidebar {
             is_open,
             is_vertical,
             refresh_history,
+            refresh_bookmarks,
             refresh_downloads,
             on_open_changed,
         };
@@ -392,39 +395,272 @@ impl LibrarySidebar {
 
         match section {
             LibrarySection::History => (self.refresh_history)(),
+            LibrarySection::Bookmarks => (self.refresh_bookmarks)(),
             LibrarySection::Downloads => (self.refresh_downloads)(),
-            LibrarySection::Bookmarks | LibrarySection::Settings => {}
+            LibrarySection::Settings => {}
         }
     }
 
-    fn build_bookmarks_placeholder() -> GtkBox {
-        let root = GtkBox::new(Orientation::Vertical, 10);
-        root.set_halign(Align::Center);
-        root.set_valign(Align::Center);
+    pub fn refresh_bookmarks(&self) {
+        (self.refresh_bookmarks)();
+    }
+
+    fn build_bookmarks_page(
+        db: Database,
+        on_open_url: Rc<dyn Fn(&str)>,
+    ) -> (GtkBox, Rc<dyn Fn()>) {
+        let root = GtkBox::new(Orientation::Vertical, 8);
         root.set_vexpand(true);
-        root.set_margin_start(16);
-        root.set_margin_end(16);
-        root.add_css_class("library-bookmarks-empty");
 
-        let icon = Image::from_icon_name("user-bookmarks-symbolic");
-        icon.set_pixel_size(36);
-        icon.set_halign(Align::Center);
-        icon.add_css_class("dim-label");
+        let search_entry = SearchEntry::new();
+        search_entry.set_placeholder_text(Some("Search bookmarks..."));
+        search_entry.set_width_chars(8);
+        search_entry.set_hexpand(true);
+        search_entry.add_css_class("history-search");
+        root.append(&search_entry);
 
-        let title = Label::new(Some("Bookmarks"));
-        title.set_halign(Align::Center);
-        title.add_css_class("library-empty-title");
+        let list_box = GtkBox::new(Orientation::Vertical, 6);
+        list_box.add_css_class("library-bookmarks-list");
 
-        let subtitle = Label::new(Some("Coming soon"));
-        subtitle.set_wrap(true);
-        subtitle.set_justify(gtk4::Justification::Center);
-        subtitle.set_halign(Align::Center);
-        subtitle.add_css_class("dim-label");
+        let empty_box = GtkBox::new(Orientation::Vertical, 10);
+        empty_box.set_halign(Align::Center);
+        empty_box.set_valign(Align::Center);
+        empty_box.set_vexpand(true);
+        empty_box.set_margin_start(16);
+        empty_box.set_margin_end(16);
+        empty_box.add_css_class("library-bookmarks-empty");
 
-        root.append(&icon);
-        root.append(&title);
-        root.append(&subtitle);
-        root
+        let empty_icon = Image::from_icon_name("user-bookmarks-symbolic");
+        empty_icon.set_pixel_size(36);
+        empty_icon.set_halign(Align::Center);
+        empty_icon.add_css_class("dim-label");
+
+        let empty_title = Label::new(Some("No bookmarks yet"));
+        empty_title.set_halign(Align::Center);
+        empty_title.add_css_class("library-empty-title");
+
+        let empty_subtitle = Label::new(Some("Click the star icon in the address bar menu to save a page."));
+        empty_subtitle.set_wrap(true);
+        empty_subtitle.set_justify(gtk4::Justification::Center);
+        empty_subtitle.set_halign(Align::Center);
+        empty_subtitle.add_css_class("dim-label");
+
+        empty_box.append(&empty_icon);
+        empty_box.append(&empty_title);
+        empty_box.append(&empty_subtitle);
+
+        let list_stack = Stack::new();
+        list_stack.set_vexpand(true);
+        list_stack.set_hexpand(true);
+
+        let scrolled = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .child(&list_box)
+            .build();
+
+        list_stack.add_named(&scrolled, Some("list"));
+        list_stack.add_named(&empty_box, Some("empty"));
+        list_stack.set_visible_child_name("empty");
+        root.append(&list_stack);
+
+        let refresh_cb: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+        let refresh: Rc<dyn Fn()> = {
+            let db = db.clone();
+            let search_entry = search_entry.clone();
+            let list_box = list_box.clone();
+            let list_stack = list_stack.clone();
+            let empty_title = empty_title.clone();
+            let empty_subtitle = empty_subtitle.clone();
+            let on_open_url = on_open_url.clone();
+            let refresh_cb = refresh_cb.clone();
+            Rc::new(move || {
+                while let Some(child) = list_box.first_child() {
+                    list_box.remove(&child);
+                }
+                let query = search_entry.text().to_string();
+                let entries = db.list_bookmarks(&query, 500).unwrap_or_default();
+
+                if entries.is_empty() {
+                    if query.trim().is_empty() {
+                        empty_title.set_text("No bookmarks yet");
+                        empty_subtitle.set_text(
+                            "Click the star icon in the address bar menu to save a page.",
+                        );
+                    } else {
+                        empty_title.set_text("No matching bookmarks");
+                        empty_subtitle.set_text("Try a different search term.");
+                    }
+                    list_stack.set_visible_child_name("empty");
+                    return;
+                }
+
+                list_stack.set_visible_child_name("list");
+                let favicon_db = webkit6::NetworkSession::default()
+                    .and_then(|s| s.website_data_manager())
+                    .and_then(|dm| dm.favicon_database());
+
+                for entry in entries {
+                    let card_box = GtkBox::new(Orientation::Horizontal, 8);
+                    card_box.set_valign(Align::Center);
+                    card_box.add_css_class("history-card");
+
+                    let favicon_img = Image::from_icon_name("web-browser-symbolic");
+                    favicon_img.set_pixel_size(16);
+                    favicon_img.set_valign(Align::Center);
+                    favicon_img.add_css_class("history-card-favicon");
+
+                    if let Some(cached) = favicon::cached_favicon(&entry.url) {
+                        favicon_img.set_paintable(Some(&cached));
+                    } else if let Some(ref fdb) = favicon_db {
+                        let img_ref = favicon_img.clone();
+                        let url_copy = entry.url.clone();
+                        fdb.favicon(&entry.url, gio::Cancellable::NONE, move |res| {
+                            if let Ok(tex) = res {
+                                favicon::cache_favicon(&url_copy, &tex);
+                                img_ref.set_paintable(Some(&tex));
+                            }
+                        });
+                    }
+
+                    let text_box = GtkBox::new(Orientation::Vertical, 2);
+                    text_box.set_hexpand(true);
+                    text_box.set_valign(Align::Center);
+
+                    let display_title = if entry.title.trim().is_empty() {
+                        entry.url.as_str()
+                    } else {
+                        entry.title.as_str()
+                    };
+                    let title_lbl = Label::new(Some(display_title));
+                    title_lbl.set_xalign(0.0);
+                    title_lbl.set_hexpand(true);
+                    title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    title_lbl.add_css_class("history-card-title");
+
+                    let url_lbl = Label::new(Some(&entry.url));
+                    url_lbl.set_xalign(0.0);
+                    url_lbl.set_hexpand(true);
+                    url_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    url_lbl.add_css_class("dim-label");
+                    url_lbl.add_css_class("history-card-url");
+
+                    text_box.append(&title_lbl);
+                    text_box.append(&url_lbl);
+
+                    let visit_area = GtkBox::new(Orientation::Horizontal, 8);
+                    visit_area.set_hexpand(true);
+                    visit_area.set_valign(Align::Center);
+                    visit_area.set_cursor_from_name(Some("pointer"));
+                    visit_area.append(&favicon_img);
+                    visit_area.append(&text_box);
+
+                    {
+                        let on_open_url = on_open_url.clone();
+                        let url = entry.url.clone();
+                        let click = GestureClick::new();
+                        click.set_button(gdk::BUTTON_PRIMARY);
+                        click.connect_released(move |_, _, _, _| {
+                            on_open_url(&url);
+                        });
+                        visit_area.add_controller(click);
+                    }
+
+                    let remove_btn = Button::from_icon_name("user-trash-symbolic");
+                    remove_btn.set_has_frame(false);
+                    remove_btn.set_valign(Align::Center);
+                    remove_btn.set_tooltip_text(Some("Remove bookmark"));
+                    remove_btn.add_css_class("flat");
+                    remove_btn.add_css_class("history-card-delete-btn");
+                    {
+                        let db = db.clone();
+                        let refresh_cb = refresh_cb.clone();
+                        let entry_id = entry.id;
+                        remove_btn.connect_clicked(move |_| {
+                            if let Err(err) = db.delete_bookmark(entry_id) {
+                                eprintln!("Failed to remove bookmark: {err}");
+                            }
+                            if let Some(cb) = refresh_cb.borrow().as_ref() {
+                                cb();
+                            }
+                        });
+                    }
+
+                    // Right-click context menu to remove bookmark
+                    let right_click = GestureClick::new();
+                    right_click.set_button(gdk::BUTTON_SECONDARY);
+                    {
+                        let card_weak = card_box.downgrade();
+                        let db = db.clone();
+                        let refresh_cb = refresh_cb.clone();
+                        let entry_id = entry.id;
+                        right_click.connect_pressed(move |gesture, _, x, y| {
+                            let Some(card) = card_weak.upgrade() else {
+                                return;
+                            };
+                            gesture.set_state(gtk4::EventSequenceState::Claimed);
+
+                            let popover = Popover::new();
+                            popover.set_has_arrow(false);
+                            popover.add_css_class("history-context-popover");
+                            popover.set_parent(&card);
+                            popover.set_pointing_to(Some(&gdk::Rectangle::new(
+                                x as i32, y as i32, 1, 1,
+                            )));
+
+                            let menu_box = GtkBox::new(Orientation::Vertical, 2);
+                            let remove_item = Button::with_label("Remove bookmark");
+                            remove_item.add_css_class("flat");
+                            remove_item.add_css_class("history-context-btn");
+                            remove_item.add_css_class("destructive-action");
+                            menu_box.append(&remove_item);
+                            popover.set_child(Some(&menu_box));
+
+                            let pop_close = popover.clone();
+                            popover.connect_closed(move |_| {
+                                pop_close.unparent();
+                            });
+                            let animator = PopoverAnimator::new(&popover);
+
+                            {
+                                let animator = animator.clone();
+                                let db = db.clone();
+                                let refresh_cb = refresh_cb.clone();
+                                remove_item.connect_clicked(move |_| {
+                                    if let Err(err) = db.delete_bookmark(entry_id) {
+                                        eprintln!("Failed to remove bookmark: {err}");
+                                    }
+                                    let refresh_cb = refresh_cb.clone();
+                                    animator.popdown_then(move || {
+                                        if let Some(cb) = refresh_cb.borrow().as_ref() {
+                                            cb();
+                                        }
+                                    });
+                                });
+                            }
+
+                            animator.popup();
+                        });
+                    }
+                    card_box.add_controller(right_click);
+
+                    card_box.append(&visit_area);
+                    card_box.append(&remove_btn);
+                    list_box.append(&card_box);
+                }
+            })
+        };
+        *refresh_cb.borrow_mut() = Some(refresh.clone());
+
+        {
+            let refresh = refresh.clone();
+            search_entry.connect_search_changed(move |_| {
+                refresh();
+            });
+        }
+
+        (root, refresh)
     }
 
     fn build_downloads_page(download_manager: DownloadManager) -> (GtkBox, Rc<dyn Fn()>) {
