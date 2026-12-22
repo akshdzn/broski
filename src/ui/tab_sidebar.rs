@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, GestureClick, GestureDrag, Image, Label, Orientation, Overflow,
-    PolicyType, Popover, PositionType, ScrolledWindow, WindowHandle, gdk, glib,
+    PolicyType, Popover, PositionType, ScrolledWindow, Stack, WindowHandle, gdk, glib,
 };
 
 const DEFAULT_SIDEBAR_WIDTH: i32 = 240;
@@ -81,6 +81,8 @@ pub struct TabSidebar {
     spacer: GtkBox,
     url_slot: GtkBox,
     tab_strip_slot: GtkBox,
+    content_stack: Stack,
+    library_slot: GtkBox,
     bottom_bar: GtkBox,
     sidebar_slot: GtkBox,
     bottom_spacer: GtkBox,
@@ -110,6 +112,11 @@ impl TabSidebar {
         container.set_vexpand(true);
         container.add_css_class("tab-sidebar");
 
+        // Tabs page inside content_stack
+        let tabs_page = GtkBox::new(Orientation::Vertical, 8);
+        tabs_page.set_vexpand(true);
+        tabs_page.set_hexpand(true);
+
         // Top bar inside a WindowHandle so the user can drag the window from the sidebar header.
         let top_bar_inner = GtkBox::new(Orientation::Horizontal, 4);
 
@@ -131,11 +138,11 @@ impl TabSidebar {
 
         let window_handle = WindowHandle::new();
         window_handle.set_child(Some(&top_bar_inner));
-        container.append(&window_handle);
+        tabs_page.append(&window_handle);
 
         // URL bar slot
         let url_slot = GtkBox::new(Orientation::Horizontal, 0);
-        container.append(&url_slot);
+        tabs_page.append(&url_slot);
 
         // "+ New Tab" button pinned above the scrollable tab list
         let new_tab_inner = GtkBox::new(Orientation::Horizontal, 8);
@@ -160,7 +167,7 @@ impl TabSidebar {
             new_tab_btn.connect_clicked(move |_| on_new_tab());
         }
         attach_new_tab_context_menu(&new_tab_btn, on_new_tab, on_new_private_tab);
-        container.append(&new_tab_btn);
+        tabs_page.append(&new_tab_btn);
 
         // Scrollable tab strip
         let tab_strip_slot = GtkBox::new(Orientation::Vertical, 0);
@@ -172,9 +179,27 @@ impl TabSidebar {
             .vexpand(true)
             .child(&tab_strip_slot)
             .build();
-        container.append(&scrolled);
+        tabs_page.append(&scrolled);
 
-        // Bottom utility bar (History & Settings SidePanel toggle on left, Downloads on right)
+        // Library page inside content_stack (populated by LibrarySidebar)
+        let library_slot = GtkBox::new(Orientation::Vertical, 0);
+        library_slot.set_vexpand(true);
+        library_slot.set_hexpand(true);
+
+        let library_handle = WindowHandle::new();
+        library_handle.set_vexpand(true);
+        library_handle.set_hexpand(true);
+        library_handle.set_child(Some(&library_slot));
+
+        let content_stack = Stack::new();
+        content_stack.set_vexpand(true);
+        content_stack.set_hexpand(true);
+        content_stack.add_named(&tabs_page, Some("tabs"));
+        content_stack.add_named(&library_handle, Some("library"));
+        content_stack.set_visible_child_name("tabs");
+        container.append(&content_stack);
+
+        // Bottom utility bar (Library toggle on left, Downloads on right)
         let bottom_bar = GtkBox::new(Orientation::Horizontal, 4);
 
         let sidebar_slot = GtkBox::new(Orientation::Horizontal, 0);
@@ -228,6 +253,8 @@ impl TabSidebar {
             spacer,
             url_slot,
             tab_strip_slot,
+            content_stack,
+            library_slot,
             bottom_bar,
             sidebar_slot,
             bottom_spacer,
@@ -243,6 +270,15 @@ impl TabSidebar {
 
     pub fn is_compact(&self) -> bool {
         self.compact.get()
+    }
+
+    pub fn library_slot(&self) -> &GtkBox {
+        &self.library_slot
+    }
+
+    pub fn set_library_mode(&self, active: bool) {
+        self.content_stack
+            .set_visible_child_name(if active { "library" } else { "tabs" });
     }
 
     pub fn set_compact(&self, compact: bool) {

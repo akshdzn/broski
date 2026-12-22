@@ -20,7 +20,6 @@ use crate::browser::permissions::{
     normalize_security_origin, permission_request_detail,
 };
 use crate::db::Database;
-use crate::ui::downloads_page::{DOWNLOADS_PAGE_URL, DownloadsPage};
 
 pub type CreateWebViewCallback =
     Rc<dyn Fn(&WebView, &NavigationAction) -> Option<gtk4::Widget>>;
@@ -503,10 +502,7 @@ pub struct BrowserTab {
     icon_image: Image,
     title_label: Label,
     close_btn: Button,
-    download_manager: DownloadManager,
     is_private: bool,
-    internal_url: Rc<RefCell<Option<String>>>,
-    downloads_page: Rc<RefCell<Option<DownloadsPage>>>,
     find_state: Rc<Cell<FindState>>,
     find_query: Rc<RefCell<String>>,
     scroll_x: Rc<Cell<f64>>,
@@ -557,7 +553,7 @@ impl BrowserTab {
         id: u64,
         web_view: WebView,
         db: Database,
-        download_manager: &DownloadManager,
+        _download_manager: &DownloadManager,
         is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
@@ -568,8 +564,6 @@ impl BrowserTab {
         content_stack.add_named(&web_view, Some("web"));
         content_stack.set_visible_child_name("web");
 
-        let internal_url: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let downloads_page: Rc<RefCell<Option<DownloadsPage>>> = Rc::new(RefCell::new(None));
         let find_state = Rc::new(Cell::new(FindState::default()));
         let find_query = Rc::new(RefCell::new(String::new()));
         let scroll_x = Rc::new(Cell::new(0.0_f64));
@@ -667,11 +661,7 @@ impl BrowserTab {
             let db = db.clone();
             let last_visit_id = last_visit_id.clone();
             let on_state_changed = callbacks.on_state_changed.clone();
-            let internal_url = internal_url.clone();
             web_view.connect_title_notify(move |wv| {
-                if internal_url.borrow().is_some() {
-                    return;
-                }
                 let real_title = wv
                     .title()
                     .map(|s| s.to_string())
@@ -698,11 +688,7 @@ impl BrowserTab {
         {
             let icon_image = icon_image.clone();
             let last_favicon_origin = last_favicon_origin.clone();
-            let internal_url = internal_url.clone();
             web_view.connect_favicon_notify(move |wv| {
-                if internal_url.borrow().is_some() {
-                    return;
-                }
                 let current_uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
                 let current_origin = favicon::origin_of(&current_uri).unwrap_or_default();
 
@@ -767,7 +753,6 @@ impl BrowserTab {
 
         // Ctrl+scroll wheel zooms the page instead of scrolling.
         {
-            let internal_url = internal_url.clone();
             let scroll_accum = Rc::new(Cell::new(0.0_f64));
             let scroll_ctrl = EventControllerScroll::new(EventControllerScrollFlags::VERTICAL);
             scroll_ctrl.set_propagation_phase(PropagationPhase::Capture);
@@ -775,9 +760,6 @@ impl BrowserTab {
                 let state = ctrl.current_event_state();
                 if !state.contains(gdk::ModifierType::CONTROL_MASK) {
                     scroll_accum.set(0.0);
-                    return glib::Propagation::Proceed;
-                }
-                if internal_url.borrow().is_some() {
                     return glib::Propagation::Proceed;
                 }
                 let Some(wv) = ctrl.widget().and_downcast::<WebView>() else {
@@ -825,7 +807,6 @@ impl BrowserTab {
             let scroll_x = scroll_x.clone();
             let scroll_y = scroll_y.clone();
             let pending_scroll = pending_scroll.clone();
-            let internal_url = internal_url.clone();
             web_view.connect_load_changed(move |wv, event| {
                 if event == LoadEvent::Committed && pending_scroll.get().is_none() {
                     scroll_x.set(0.0);
@@ -862,9 +843,8 @@ impl BrowserTab {
                     } else if let Some(texture) = wv.favicon() {
                         icon_image.set_paintable(Some(&texture));
                     }
-                    if internal_url.borrow().is_none()
-                        && webkit6::prelude::WebViewExt::settings(wv)
-                            .is_some_and(|s| s.enables_javascript())
+                    if webkit6::prelude::WebViewExt::settings(wv)
+                        .is_some_and(|s| s.enables_javascript())
                     {
                         let restore_js = if let Some((px, py)) = pending_scroll.take() {
                             scroll_x.set(px);
@@ -1065,10 +1045,7 @@ impl BrowserTab {
             icon_image,
             title_label,
             close_btn,
-            download_manager: download_manager.clone(),
             is_private,
-            internal_url,
-            downloads_page,
             find_state,
             find_query,
             scroll_x,
@@ -1080,27 +1057,10 @@ impl BrowserTab {
     }
 
     pub fn load_uri(&self, uri: &str) {
-        if uri.starts_with(DOWNLOADS_PAGE_URL) {
-            let mut dp_opt = self.downloads_page.borrow_mut();
-            let page = dp_opt.get_or_insert_with(|| {
-                let p = DownloadsPage::new(self.download_manager.clone());
-                self.content_stack.add_named(&p.root, Some("downloads"));
-                p
-            });
-            page.refresh();
-            *self.internal_url.borrow_mut() = Some(DOWNLOADS_PAGE_URL.to_string());
-            self.content_stack.set_visible_child_name("downloads");
-            self.title_label.set_text("Downloads");
-            self.tab_widget.set_tooltip_text(Some("Downloads"));
-            self.icon_image.set_icon_name(Some("folder-download-symbolic"));
-            (self.on_state_changed)(self.id);
-        } else {
-            *self.internal_url.borrow_mut() = None;
-            self.content_stack.set_visible_child_name("web");
-            self.sync_web_header();
-            self.web_view.load_uri(uri);
-            (self.on_state_changed)(self.id);
-        }
+        self.content_stack.set_visible_child_name("web");
+        self.sync_web_header();
+        self.web_view.load_uri(uri);
+        (self.on_state_changed)(self.id);
     }
 
     fn sync_web_header(&self) {
@@ -1125,128 +1085,73 @@ impl BrowserTab {
         }
     }
 
-    pub fn is_internal_page(&self) -> bool {
-        self.internal_url.borrow().is_some()
-    }
-
     pub fn current_uri(&self) -> Option<String> {
-        if let Some(internal) = self.internal_url.borrow().clone() {
-            return Some(internal);
-        }
         self.web_view.uri().map(|u| u.to_string())
     }
 
     pub fn can_go_back(&self) -> bool {
-        if self.is_internal_page() {
-            self.web_view
-                .uri()
-                .is_some_and(|u| !u.is_empty())
-        } else {
-            self.web_view.can_go_back()
-        }
+        self.web_view.can_go_back()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        !self.is_internal_page() && self.web_view.can_go_forward()
+        self.web_view.can_go_forward()
     }
 
     pub fn go_back(&self) {
-        if self.is_internal_page() {
-            if self.web_view.uri().is_some_and(|u| !u.is_empty()) {
-                *self.internal_url.borrow_mut() = None;
-                self.content_stack.set_visible_child_name("web");
-                self.sync_web_header();
-                (self.on_state_changed)(self.id);
-            }
-        } else {
-            self.web_view.go_back();
-        }
+        self.web_view.go_back();
     }
 
     pub fn go_forward(&self) {
-        if !self.is_internal_page() {
-            self.web_view.go_forward();
-        }
+        self.web_view.go_forward();
     }
 
     pub fn reload(&self) {
-        if self.is_internal_page() {
-            if let Some(page) = self.downloads_page.borrow().as_ref() {
-                page.refresh();
-            }
-        } else {
-            self.web_view.reload();
-        }
+        self.web_view.reload();
     }
 
     pub fn stop_loading(&self) {
-        if !self.is_internal_page() {
-            self.web_view.stop_loading();
-        }
+        self.web_view.stop_loading();
     }
 
     pub fn is_loading(&self) -> bool {
-        !self.is_internal_page() && self.web_view.is_loading()
+        self.web_view.is_loading()
     }
 
     pub fn estimated_load_progress(&self) -> f64 {
-        if self.is_internal_page() {
-            1.0
-        } else {
-            self.web_view.estimated_load_progress()
-        }
+        self.web_view.estimated_load_progress()
     }
 
     pub fn zoom_level(&self) -> f64 {
-        if self.is_internal_page() {
-            DEFAULT_ZOOM_LEVEL
-        } else {
-            self.web_view.zoom_level()
-        }
+        self.web_view.zoom_level()
     }
 
     pub fn zoom_in(&self) {
-        if !self.is_internal_page() {
-            self.web_view
-                .set_zoom_level(next_zoom_in(self.web_view.zoom_level()));
-        }
+        self.web_view
+            .set_zoom_level(next_zoom_in(self.web_view.zoom_level()));
     }
 
     pub fn zoom_out(&self) {
-        if !self.is_internal_page() {
-            self.web_view
-                .set_zoom_level(next_zoom_out(self.web_view.zoom_level()));
-        }
+        self.web_view
+            .set_zoom_level(next_zoom_out(self.web_view.zoom_level()));
     }
 
     pub fn reset_zoom(&self) {
-        if !self.is_internal_page() {
-            self.web_view.set_zoom_level(DEFAULT_ZOOM_LEVEL);
-        }
+        self.web_view.set_zoom_level(DEFAULT_ZOOM_LEVEL);
     }
 
     pub fn security_status(&self) -> PageSecurity {
-        if self.is_internal_page() {
-            return PageSecurity::Internal;
-        }
         let uri = self.web_view.uri();
         let tls_flags = self.web_view.tls_info().map(|(_cert, flags)| flags);
         classify_page_security(uri.as_deref(), false, tls_flags)
     }
 
     pub fn open_inspector(&self) {
-        if self.is_internal_page() {
-            return;
-        }
         if let Some(inspector) = self.web_view.inspector() {
             inspector.show();
         }
     }
 
     pub fn print(&self, parent: &impl IsA<gtk4::Window>) {
-        if self.is_internal_page() {
-            return;
-        }
         let op = PrintOperation::new(&self.web_view);
         op.connect_failed(|_, err| {
             eprintln!("Print failed: {err}");
@@ -1256,7 +1161,7 @@ impl BrowserTab {
 
     pub fn find_text(&self, query: &str) {
         *self.find_query.borrow_mut() = query.to_string();
-        if query.is_empty() || self.is_internal_page() {
+        if query.is_empty() {
             self.clear_find_highlights();
             return;
         }
@@ -1285,9 +1190,6 @@ impl BrowserTab {
     }
 
     fn find_step(&self, delta: i32) {
-        if self.is_internal_page() {
-            return;
-        }
         let query = self.find_query.borrow().clone();
         if query.is_empty() {
             return;
@@ -1426,11 +1328,7 @@ impl BrowserTab {
     }
 
     pub fn scroll_position(&self) -> (f64, f64) {
-        if self.is_internal_page() {
-            (0.0, 0.0)
-        } else {
-            (self.scroll_x.get(), self.scroll_y.get())
-        }
+        (self.scroll_x.get(), self.scroll_y.get())
     }
 }
 

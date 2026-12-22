@@ -1,503 +1,753 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CssProvider, DropDown, GestureClick, GestureDrag, Grid, Image,
-    InterfaceColorScheme, Label, ListItem, ListView, NoSelection, Orientation, Overflow, Overlay,
-    PolicyType, Popover, Revealer, RevealerTransitionType, ScrolledWindow, SearchEntry,
-    SignalListItemFactory, Stack, StackSwitcher, Switch, Window, gdk, gio, glib, pango,
+    Align, Box as GtkBox, Button, DropDown, GestureClick, Grid, Image, Label, ListItem, ListView,
+    NoSelection, Orientation, Overflow, Overlay, PolicyType, Popover, ProgressBar, Revealer,
+    RevealerTransitionType, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack, Switch,
+    Window, gdk, gio, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
+use crate::browser::downloads::{DownloadManager, OpenFileOutcome, format_bytes};
 use crate::browser::favicon;
 use crate::browser::site_data;
 use crate::db::Database;
-use crate::db::models::{AppSettings, HistoryEntry, TabLayoutMode, ThemeMode};
+use crate::db::models::{
+    AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, TabLayoutMode, ThemeMode,
+};
 use crate::ui::clear_data_dialog;
 use crate::ui::popover_anim::PopoverAnimator;
+use crate::ui::theme::apply_theme;
 
-const DARK_CSS: &str = "
-@define-color window_bg_color #111111;
-@define-color view_bg_color #111111;
-@define-color headerbar_bg_color #111111;
-@define-color popover_bg_color #161616;
-@define-color dialog_bg_color #141414;
-@define-color card_bg_color #1a1a1a;
+const RAIL_WIDTH: i32 = 84;
+const HORIZONTAL_CONTENT_WIDTH: i32 = 280;
+const SLIDE_ANIM_MS: u32 = 220;
 
-window,
-window.background,
-window.csd,
-headerbar,
-.tab-strip-row,
-.side-panel,
-.tab-sidebar,
-.top-window-controls,
-.clear-data-dialog {
-    background-color: #111111;
-    background-image: none;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySection {
+    History,
+    Bookmarks,
+    Downloads,
+    Settings,
 }
 
-/* Floating menus, popovers, and context menus */
-popover,
-popover.background,
-popover.menu {
-    background: transparent;
-}
-popover > contents,
-popover.background > contents,
-popover.menu > contents,
-.autocomplete-popover > contents,
-.downloads-popover > contents,
-.more-options-popover > contents,
-.history-context-popover > contents {
-    background-color: #161616;
-    background-image: none;
-    color: @window_fg_color;
-    border: 1px solid alpha(white, 0.10);
-    box-shadow: 0 6px 20px alpha(black, 0.65);
-}
-popover > arrow,
-popover.background > arrow,
-popover.menu > arrow {
-    background-color: #161616;
-    border: 1px solid alpha(white, 0.10);
-}
-popover separator,
-popover.menu separator {
-    background-color: alpha(white, 0.08);
-}
-popover.menu modelbutton,
-.history-context-btn {
-    background-color: transparent;
-    background-image: none;
-    color: @window_fg_color;
-    border: none;
-    box-shadow: none;
-}
-popover.menu modelbutton:hover,
-popover.menu modelbutton:selected,
-.history-context-btn:hover {
-    background-color: alpha(white, 0.09);
-}
-popover.menu modelbutton:active,
-.history-context-btn:active {
-    background-color: alpha(white, 0.14);
-}
-button.destructive-action.history-context-btn {
-    background-color: transparent;
-    background-image: none;
-    color: #ff7b7b;
-}
-button.destructive-action.history-context-btn:hover {
-    background-color: #432022;
-}
-
-/* Dropdowns and their popup lists */
-dropdown > button,
-dropdown > button.toggle {
-    background-color: #1a1a1a;
-    background-image: none;
-    color: @window_fg_color;
-    border: 1px solid alpha(white, 0.10);
-    box-shadow: none;
-}
-dropdown > button:hover,
-dropdown > button.toggle:hover {
-    background-color: #222222;
-}
-dropdown > button:active,
-dropdown > button:checked,
-dropdown > button.toggle:checked {
-    background-color: #262626;
-}
-dropdown popover > contents {
-    background-color: #161616;
-    background-image: none;
-    border: 1px solid alpha(white, 0.10);
-    box-shadow: 0 6px 20px alpha(black, 0.65);
-}
-dropdown popover listview,
-dropdown popover listview.view {
-    background-color: transparent;
-    color: @window_fg_color;
-}
-dropdown popover listview > row {
-    background-color: transparent;
-    border-radius: 6px;
-}
-dropdown popover listview > row:hover {
-    background-color: alpha(white, 0.09);
-}
-dropdown popover listview > row:selected {
-    background-color: alpha(white, 0.14);
-}
-
-/* Tooltips */
-tooltip,
-tooltip.background {
-    background-color: #161616;
-    background-image: none;
-    color: @window_fg_color;
-    border: 1px solid alpha(white, 0.10);
-    border-radius: 8px;
-}
-
-/* Entries, switches, and existing dark overrides */
-entry {
-    background-color: alpha(white, 0.07);
-    color: @window_fg_color;
-}
-.history-search {
-    background-color: alpha(@window_fg_color, 0.08);
-}
-.clear-data-option-row {
-    background-color: #181818;
-    border: 1px solid alpha(white, 0.06);
-}
-button.destructive-action.history-clear-btn,
-.history-clear-btn {
-    background-color: #432022;
-    background-image: none;
-}
-.history-list-fade {
-    background-image: linear-gradient(to top, #111111 0%, alpha(#111111, 0.0) 100%);
-}
-";
-
-const PRIVATE_CSS: &str = "
-window.private-window,
-window.private-window.background,
-window.private-window.csd,
-window.private-window headerbar,
-window.private-window .tab-strip-row,
-window.private-window .side-panel,
-window.private-window .tab-sidebar,
-window.private-window .top-window-controls,
-window.private-window .clear-data-dialog,
-window.private-window .downloads-page {
-    background-color: #181024;
-    background-image: none;
-    color: #f3efff;
-}
-
-window.private-window popover,
-window.private-window popover.background,
-window.private-window popover.menu {
-    background: transparent;
-}
-
-window.private-window popover > contents,
-window.private-window popover.background > contents,
-window.private-window popover.menu > contents,
-window.private-window .autocomplete-popover > contents,
-window.private-window .downloads-popover > contents,
-window.private-window .more-options-popover > contents,
-window.private-window .history-context-popover > contents {
-    background-color: #211633;
-    background-image: none;
-    color: #f3efff;
-    border: 1px solid alpha(#c4b5fd, 0.16);
-    box-shadow: 0 6px 20px alpha(black, 0.65);
-}
-
-window.private-window popover > arrow,
-window.private-window popover.background > arrow,
-window.private-window popover.menu > arrow {
-    background-color: #211633;
-    border: 1px solid alpha(#c4b5fd, 0.16);
-}
-
-window.private-window .history-context-btn,
-window.private-window popover.menu modelbutton {
-    background-color: transparent;
-    background-image: none;
-    color: #f3efff;
-    border: none;
-    box-shadow: none;
-}
-
-window.private-window .history-context-btn:hover,
-window.private-window popover.menu modelbutton:hover,
-window.private-window popover.menu modelbutton:selected {
-    background-color: alpha(#c4b5fd, 0.12);
-}
-
-window.private-window .history-context-btn:active,
-window.private-window popover.menu modelbutton:active {
-    background-color: alpha(#c4b5fd, 0.18);
-}
-
-window.private-window entry {
-    background-color: alpha(#c4b5fd, 0.10);
-    color: #f3efff;
-}
-
-window.private-window entry placeholder {
-    color: alpha(#f3efff, 0.55);
-}
-
-window.private-window .browser-tab:hover,
-window.private-window .browser-tab.vertical-tab:hover,
-window.private-window .new-tab-vertical-btn:hover,
-window.private-window .tab-sidebar button:hover {
-    background-color: alpha(#c4b5fd, 0.10);
-}
-
-window.private-window .browser-tab.active-tab,
-window.private-window .browser-tab.vertical-tab.active-tab {
-    background-color: alpha(#c4b5fd, 0.18);
-}
-
-window.private-window .find-bar {
-    background-color: #211633;
-    border: 1px solid alpha(#c4b5fd, 0.20);
-    color: #f3efff;
-}
-
-window.private-window .private-history-empty-icon {
-    opacity: 0.65;
-    color: #c4b5fd;
-}
-
-window.private-window .private-history-empty-label {
-    opacity: 0.80;
-    font-size: 0.92em;
-    color: #f3efff;
-}
-
-window.private-window .history-list-fade {
-    background-image: linear-gradient(to top, #181024 0%, alpha(#181024, 0.0) 100%);
-}
-";
-
-thread_local! {
-    static DARK_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
-    static PRIVATE_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
-}
-
-pub fn ensure_private_css_installed() {
-    PRIVATE_CSS_PROVIDER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            let p = CssProvider::new();
-            p.load_from_string(PRIVATE_CSS);
-            if let Some(display) = gdk::Display::default() {
-                gtk4::style_context_add_provider_for_display(
-                    &display,
-                    &p,
-                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
-                );
-            }
-            *slot = Some(p);
-        }
-    });
-}
-
-fn is_system_dark(gtk_settings: &gtk4::Settings) -> bool {
-    if gtk_settings.gtk_interface_color_scheme() == InterfaceColorScheme::Dark
-        || gtk_settings
-            .gtk_theme_name()
-            .is_some_and(|n| n.to_ascii_lowercase().contains("dark"))
-    {
-        return true;
-    }
-    gio::SettingsSchemaSource::default()
-        .and_then(|s| s.lookup("org.gnome.desktop.interface", true))
-        .is_some_and(|_| {
-            gio::Settings::new("org.gnome.desktop.interface").string("color-scheme")
-                == "prefer-dark"
-        })
-}
-
-pub fn apply_theme(theme: ThemeMode) {
-    let Some(gtk_settings) = gtk4::Settings::default() else {
-        return;
-    };
-    match theme {
-        ThemeMode::Device => gtk_settings.reset_property("gtk-interface-color-scheme"),
-        ThemeMode::Light => {
-            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Light);
-        }
-        ThemeMode::Dark => {
-            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Dark);
+impl LibrarySection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::History => "history",
+            Self::Bookmarks => "bookmarks",
+            Self::Downloads => "downloads",
+            Self::Settings => "settings",
         }
     }
 
-    let use_dark = match theme {
-        ThemeMode::Dark => true,
-        ThemeMode::Light => false,
-        ThemeMode::Device => is_system_dark(&gtk_settings),
-    };
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::History => "History",
+            Self::Bookmarks => "Bookmarks",
+            Self::Downloads => "Downloads",
+            Self::Settings => "Settings",
+        }
+    }
 
-    DARK_CSS_PROVIDER.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        let provider = slot.get_or_insert_with(|| {
-            let p = CssProvider::new();
-            if let Some(display) = gdk::Display::default() {
-                gtk4::style_context_add_provider_for_display(
-                    &display,
-                    &p,
-                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
-                );
-            }
-            p
-        });
-        provider.load_from_string(if use_dark { DARK_CSS } else { "" });
-    });
+    fn icon_name(self) -> &'static str {
+        match self {
+            Self::History => "document-open-recent-symbolic",
+            Self::Bookmarks => "user-bookmarks-symbolic",
+            Self::Downloads => "folder-download-symbolic",
+            Self::Settings => "emblem-system-symbolic",
+        }
+    }
+
+    fn all() -> [Self; 4] {
+        [
+            Self::History,
+            Self::Bookmarks,
+            Self::Downloads,
+            Self::Settings,
+        ]
+    }
 }
 
 #[derive(Clone)]
-pub struct SidePanel {
-    pub revealer: Revealer,
+pub struct LibrarySidebar {
+    /// Sliding vertical menu rail placed to the left of the tab sidebar.
+    pub rail_revealer: Revealer,
+    /// Library content widget mounted inside TabSidebar (Vertical mode)
+    /// or inside `horizontal_revealer` (Horizontal mode).
+    pub content_root: GtkBox,
+    /// Fallback slide-in container for content when TabLayoutMode is Horizontal.
+    pub horizontal_revealer: Revealer,
+    horizontal_slot: GtkBox,
     stack: Stack,
+    header_title: Label,
+    rail_buttons: Rc<RefCell<Vec<(LibrarySection, Button)>>>,
+    current_section: Rc<Cell<LibrarySection>>,
+    is_open: Rc<Cell<bool>>,
+    is_vertical: Rc<Cell<bool>>,
     refresh_history: Rc<dyn Fn()>,
+    refresh_downloads: Rc<dyn Fn()>,
+    on_open_changed: Rc<dyn Fn(bool)>,
 }
 
-impl SidePanel {
+impl LibrarySidebar {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         db: Database,
+        download_manager: DownloadManager,
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
         is_private: bool,
         on_open_url: Rc<dyn Fn(&str)>,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
+        on_open_changed: Rc<dyn Fn(bool)>,
     ) -> Self {
-        let container = GtkBox::new(Orientation::Vertical, 8);
-        container.set_size_request(240, -1);
-        container.set_hexpand(false);
-        container.add_css_class("side-panel");
+        let current_section = Rc::new(Cell::new(LibrarySection::History));
+        let is_open = Rc::new(Cell::new(false));
+        let is_vertical = Rc::new(Cell::new(true));
+        let rail_buttons: Rc<RefCell<Vec<(LibrarySection, Button)>>> =
+            Rc::new(RefCell::new(Vec::new()));
 
-        // Left-edge drag handle for resizing the sidebar
-        let resize_handle = GtkBox::new(Orientation::Vertical, 0);
-        resize_handle.set_size_request(5, -1);
-        resize_handle.set_cursor_from_name(Some("col-resize"));
+        // --- Left Library Rail ---
+        let rail_box = GtkBox::new(Orientation::Vertical, 6);
+        rail_box.set_size_request(RAIL_WIDTH, -1);
+        rail_box.set_vexpand(true);
+        rail_box.set_hexpand(false);
+        rail_box.set_valign(Align::Fill);
+        rail_box.add_css_class("library-rail");
 
-        let drag = GestureDrag::new();
-        let start_width = Rc::new(Cell::new(220));
-        {
-            let container = container.clone();
-            let start_width = start_width.clone();
-            drag.connect_drag_begin(move |_, _, _| {
-                start_width.set(container.width().max(180));
-            });
-        }
-        {
-            let container = container.clone();
-            drag.connect_drag_update(move |_, offset_x, _| {
-                let new_width = (start_width.get() - offset_x as i32).clamp(180, 500);
-                container.set_size_request(new_width, -1);
-            });
-        }
-        resize_handle.add_controller(drag);
+        let rail_items_box = GtkBox::new(Orientation::Vertical, 6);
+        rail_items_box.set_valign(Align::Center);
+        rail_items_box.set_vexpand(true);
+        rail_items_box.set_halign(Align::Fill);
+        rail_box.append(&rail_items_box);
 
-        let wrapper = GtkBox::new(Orientation::Horizontal, 0);
-        wrapper.set_overflow(Overflow::Hidden);
-        wrapper.set_hexpand(false);
-        wrapper.append(&resize_handle);
-        wrapper.append(&container);
+        let back_btn = Button::from_icon_name("go-previous-symbolic");
+        back_btn.set_has_frame(false);
+        back_btn.set_halign(Align::Center);
+        back_btn.set_valign(Align::End);
+        back_btn.set_tooltip_text(Some("Back to Tabs"));
+        back_btn.add_css_class("library-back-btn");
+        rail_box.append(&back_btn);
 
-        let revealer = Revealer::new();
-        revealer.set_transition_type(RevealerTransitionType::SlideLeft);
-        revealer.set_transition_duration(220);
-        revealer.set_hexpand(false);
-        revealer.set_reveal_child(false);
-        revealer.set_visible(false);
-        revealer.set_child(Some(&wrapper));
+        let rail_revealer = Revealer::new();
+        rail_revealer.set_transition_type(RevealerTransitionType::SlideRight);
+        rail_revealer.set_transition_duration(SLIDE_ANIM_MS);
+        rail_revealer.set_hexpand(false);
+        rail_revealer.set_reveal_child(false);
+        rail_revealer.set_visible(false);
+        rail_revealer.set_overflow(Overflow::Hidden);
+        rail_revealer.set_child(Some(&rail_box));
 
-        revealer.connect_child_revealed_notify(|r| {
+        rail_revealer.connect_child_revealed_notify(|r| {
             if !r.reveals_child() && !r.is_child_revealed() {
                 r.set_visible(false);
             }
         });
 
-        let stack = Stack::new();
-        stack.set_vexpand(true);
+        // --- Content Panel ---
+        let content_root = GtkBox::new(Orientation::Vertical, 8);
+        content_root.set_vexpand(true);
+        content_root.set_hexpand(true);
+        content_root.add_css_class("library-content");
 
-        // Top bar: [ History | Settings ] switcher + Close button
         let header = GtkBox::new(Orientation::Horizontal, 6);
+        header.set_valign(Align::Center);
+        header.add_css_class("library-header");
 
-        let switcher = StackSwitcher::new();
-        switcher.set_stack(Some(&stack));
-        switcher.set_hexpand(true);
+        let header_title = Label::new(Some(LibrarySection::History.title()));
+        header_title.set_xalign(0.0);
+        header_title.set_hexpand(true);
+        header_title.add_css_class("library-header-title");
 
         let close_btn = Button::from_icon_name("window-close-symbolic");
         close_btn.set_has_frame(false);
-        close_btn.set_tooltip_text(Some("Close Sidebar"));
+        close_btn.set_tooltip_text(Some("Close Library"));
+        close_btn.add_css_class("library-close-btn");
 
-        header.append(&switcher);
+        header.append(&header_title);
         header.append(&close_btn);
+        content_root.append(&header);
 
-        container.append(&header);
-        container.append(&stack);
+        let stack = Stack::new();
+        stack.set_vexpand(true);
+        stack.set_hexpand(true);
+        content_root.append(&stack);
 
-        {
-            let revealer_weak = revealer.downgrade();
-            close_btn.connect_clicked(move |_| {
-                if let Some(r) = revealer_weak.upgrade() {
-                    r.set_reveal_child(false);
-                }
-            });
-        }
+        // Horizontal-mode fallback revealer
+        let horizontal_slot = GtkBox::new(Orientation::Vertical, 0);
+        horizontal_slot.set_size_request(HORIZONTAL_CONTENT_WIDTH, -1);
+        horizontal_slot.set_vexpand(true);
+        horizontal_slot.set_hexpand(false);
+        horizontal_slot.add_css_class("library-horizontal-panel");
 
-        // --- History Page ---
+        let horizontal_revealer = Revealer::new();
+        horizontal_revealer.set_transition_type(RevealerTransitionType::SlideRight);
+        horizontal_revealer.set_transition_duration(SLIDE_ANIM_MS);
+        horizontal_revealer.set_hexpand(false);
+        horizontal_revealer.set_reveal_child(false);
+        horizontal_revealer.set_visible(false);
+        horizontal_revealer.set_overflow(Overflow::Hidden);
+        horizontal_revealer.set_child(Some(&horizontal_slot));
+
+        horizontal_revealer.connect_child_revealed_notify(|r| {
+            if !r.reveals_child() && !r.is_child_revealed() {
+                r.set_visible(false);
+            }
+        });
+
+        // --- Pages ---
         let (history_page, refresh_history): (GtkBox, Rc<dyn Fn()>) = if is_private {
             (Self::build_private_history_page(), Rc::new(|| {}))
         } else {
             Self::build_history_page(db.clone(), on_open_url)
         };
-        stack.add_titled(&history_page, Some("history"), "History");
+        stack.add_named(&history_page, Some(LibrarySection::History.as_str()));
 
-        // --- Settings Page ---
-        let settings_page = Self::build_settings_page(
-            db,
-            current_settings,
-            webkit_settings,
-            on_layout_changed,
-        );
-        stack.add_titled(&settings_page, Some("settings"), "Settings");
+        let bookmarks_page = Self::build_bookmarks_placeholder();
+        stack.add_named(&bookmarks_page, Some(LibrarySection::Bookmarks.as_str()));
 
-        {
-            let refresh_history = refresh_history.clone();
-            stack.connect_visible_child_name_notify(move |s| {
-                if s.visible_child_name().as_deref() == Some("history") {
-                    refresh_history();
+        let (downloads_page, refresh_downloads) = Self::build_downloads_page(download_manager);
+        stack.add_named(&downloads_page, Some(LibrarySection::Downloads.as_str()));
+
+        let settings_page =
+            Self::build_settings_page(db, current_settings, webkit_settings, on_layout_changed);
+        stack.add_named(&settings_page, Some(LibrarySection::Settings.as_str()));
+
+        stack.set_visible_child_name(LibrarySection::History.as_str());
+
+        let sidebar = Self {
+            rail_revealer,
+            content_root,
+            horizontal_revealer,
+            horizontal_slot,
+            stack,
+            header_title,
+            rail_buttons: rail_buttons.clone(),
+            current_section,
+            is_open,
+            is_vertical,
+            refresh_history,
+            refresh_downloads,
+            on_open_changed,
+        };
+
+        // Build vertical rail buttons (icon over label, Arc-style)
+        for section in LibrarySection::all() {
+            let inner = GtkBox::new(Orientation::Vertical, 4);
+            inner.set_halign(Align::Center);
+            inner.set_valign(Align::Center);
+
+            let icon = Image::from_icon_name(section.icon_name());
+            icon.set_pixel_size(18);
+            icon.set_halign(Align::Center);
+
+            let label = Label::new(Some(section.title()));
+            label.set_halign(Align::Center);
+            label.add_css_class("library-rail-label");
+
+            inner.append(&icon);
+            inner.append(&label);
+
+            let btn = Button::new();
+            btn.set_has_frame(false);
+            btn.set_halign(Align::Fill);
+            btn.set_tooltip_text(Some(section.title()));
+            btn.add_css_class("library-rail-btn");
+            if section == LibrarySection::History {
+                btn.add_css_class("active");
+            }
+            btn.set_child(Some(&inner));
+
+            let sb = sidebar.clone();
+            btn.connect_clicked(move |_| {
+                if sb.is_open() && sb.current_section() == section {
+                    sb.close();
+                } else {
+                    sb.open_section(section);
                 }
             });
+
+            rail_buttons.borrow_mut().push((section, btn.clone()));
+            rail_items_box.append(&btn);
         }
 
-        Self {
-            revealer,
-            stack,
-            refresh_history,
+        {
+            let sb = sidebar.clone();
+            close_btn.connect_clicked(move |_| sb.close());
         }
+        {
+            let sb = sidebar.clone();
+            back_btn.connect_clicked(move |_| sb.close());
+        }
+
+        sidebar
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.is_open.get()
+    }
+
+    pub fn current_section(&self) -> LibrarySection {
+        self.current_section.get()
     }
 
     pub fn toggle(&self) {
-        let next_visible = !self.revealer.reveals_child();
-        if next_visible {
-            if self.stack.visible_child_name().as_deref() == Some("history") {
-                (self.refresh_history)();
-            }
-            self.revealer.set_visible(true);
+        if self.is_open.get() {
+            self.close();
+        } else {
+            self.open_section(self.current_section.get());
         }
-        self.revealer.set_reveal_child(next_visible);
     }
 
-    pub fn toggle_page(&self, page_name: &str) {
-        let is_visible = self.revealer.reveals_child();
-        let current = self.stack.visible_child_name();
-        if is_visible && current.as_deref() == Some(page_name) {
-            self.revealer.set_reveal_child(false);
+    pub fn toggle_section(&self, section: LibrarySection) {
+        if self.is_open.get() && self.current_section.get() == section {
+            self.close();
         } else {
-            self.stack.set_visible_child_name(page_name);
-            if page_name == "history" {
-                (self.refresh_history)();
-            }
-            self.revealer.set_visible(true);
-            self.revealer.set_reveal_child(true);
+            self.open_section(section);
         }
+    }
+
+    pub fn open_section(&self, section: LibrarySection) {
+        self.select_section(section);
+        let was_open = self.is_open.get();
+        self.is_open.set(true);
+        self.rail_revealer.set_visible(true);
+        self.rail_revealer.set_reveal_child(true);
+        if !self.is_vertical.get() {
+            self.horizontal_revealer.set_visible(true);
+            self.horizontal_revealer.set_reveal_child(true);
+        }
+        if !was_open {
+            (self.on_open_changed)(true);
+        }
+    }
+
+    pub fn close(&self) {
+        if !self.is_open.get() {
+            return;
+        }
+        self.is_open.set(false);
+        self.rail_revealer.set_reveal_child(false);
+        self.horizontal_revealer.set_reveal_child(false);
+        (self.on_open_changed)(false);
+    }
+
+    pub fn set_layout_mode(&self, is_vertical: bool, vertical_slot: &GtkBox) {
+        self.is_vertical.set(is_vertical);
+        let target = if is_vertical {
+            vertical_slot
+        } else {
+            &self.horizontal_slot
+        };
+        if let Some(parent) = self.content_root.parent()
+            && parent != *target
+            && let Ok(box_parent) = parent.downcast::<GtkBox>()
+        {
+            box_parent.remove(&self.content_root);
+        }
+        if self.content_root.parent().is_none() {
+            target.append(&self.content_root);
+        }
+
+        if is_vertical {
+            self.horizontal_revealer.set_reveal_child(false);
+            self.horizontal_revealer.set_visible(false);
+        } else if self.is_open.get() {
+            self.horizontal_revealer.set_visible(true);
+            self.horizontal_revealer.set_reveal_child(true);
+        }
+    }
+
+    pub fn set_fullscreen_hidden(&self, hidden: bool) {
+        if hidden {
+            self.rail_revealer.set_visible(false);
+            self.horizontal_revealer.set_visible(false);
+        } else if self.is_open.get() {
+            self.rail_revealer.set_visible(true);
+            self.rail_revealer.set_reveal_child(true);
+            if !self.is_vertical.get() {
+                self.horizontal_revealer.set_visible(true);
+                self.horizontal_revealer.set_reveal_child(true);
+            }
+        }
+    }
+
+    fn select_section(&self, section: LibrarySection) {
+        self.current_section.set(section);
+        self.header_title.set_text(section.title());
+        self.stack.set_visible_child_name(section.as_str());
+
+        for (s, btn) in self.rail_buttons.borrow().iter() {
+            if *s == section {
+                btn.add_css_class("active");
+            } else {
+                btn.remove_css_class("active");
+            }
+        }
+
+        match section {
+            LibrarySection::History => (self.refresh_history)(),
+            LibrarySection::Downloads => (self.refresh_downloads)(),
+            LibrarySection::Bookmarks | LibrarySection::Settings => {}
+        }
+    }
+
+    fn build_bookmarks_placeholder() -> GtkBox {
+        let root = GtkBox::new(Orientation::Vertical, 10);
+        root.set_halign(Align::Center);
+        root.set_valign(Align::Center);
+        root.set_vexpand(true);
+        root.set_margin_start(16);
+        root.set_margin_end(16);
+        root.add_css_class("library-bookmarks-empty");
+
+        let icon = Image::from_icon_name("user-bookmarks-symbolic");
+        icon.set_pixel_size(36);
+        icon.set_halign(Align::Center);
+        icon.add_css_class("dim-label");
+
+        let title = Label::new(Some("Bookmarks"));
+        title.set_halign(Align::Center);
+        title.add_css_class("library-empty-title");
+
+        let subtitle = Label::new(Some("Coming soon"));
+        subtitle.set_wrap(true);
+        subtitle.set_justify(gtk4::Justification::Center);
+        subtitle.set_halign(Align::Center);
+        subtitle.add_css_class("dim-label");
+
+        root.append(&icon);
+        root.append(&title);
+        root.append(&subtitle);
+        root
+    }
+
+    fn build_downloads_page(download_manager: DownloadManager) -> (GtkBox, Rc<dyn Fn()>) {
+        let root = GtkBox::new(Orientation::Vertical, 8);
+        root.set_vexpand(true);
+
+        let top_bar = GtkBox::new(Orientation::Horizontal, 6);
+        let search_entry = SearchEntry::new();
+        search_entry.set_placeholder_text(Some("Search..."));
+        search_entry.set_width_chars(8);
+        search_entry.set_hexpand(true);
+        search_entry.add_css_class("history-search");
+
+        let clear_btn = Button::with_label("Clear");
+        clear_btn.add_css_class("destructive-action");
+        clear_btn.add_css_class("history-clear-btn");
+        clear_btn.set_tooltip_text(Some("Clear Downloads"));
+
+        top_bar.append(&search_entry);
+        top_bar.append(&clear_btn);
+        root.append(&top_bar);
+
+        // Toast banner for "Will be opened after download finishes"
+        let toast_label = Label::new(None);
+        toast_label.add_css_class("library-download-toast");
+        toast_label.set_halign(Align::Center);
+        toast_label.set_wrap(true);
+        toast_label.set_justify(gtk4::Justification::Center);
+
+        let toast_revealer = Revealer::new();
+        toast_revealer.set_transition_type(RevealerTransitionType::Crossfade);
+        toast_revealer.set_transition_duration(180);
+        toast_revealer.set_reveal_child(false);
+        toast_revealer.set_child(Some(&toast_label));
+        root.append(&toast_revealer);
+
+        let list_box = GtkBox::new(Orientation::Vertical, 6);
+        list_box.add_css_class("library-downloads-list");
+
+        let scrolled = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .child(&list_box)
+            .build();
+        root.append(&scrolled);
+
+        let pulse_bars: Rc<RefCell<Vec<ProgressBar>>> = Rc::new(RefCell::new(Vec::new()));
+        let rendered_order: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
+        let rendered_cards: Rc<RefCell<HashMap<i64, RenderedDownloadCard>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let toast_gen = Rc::new(RefCell::new(0u64));
+
+        // Pulse indeterminate progress bars while the downloads view is mapped.
+        {
+            let root_weak = root.downgrade();
+            let pulse_bars = pulse_bars.clone();
+            glib::timeout_add_local(Duration::from_millis(80), move || {
+                let Some(root_w) = root_weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if root_w.is_mapped() {
+                    for bar in pulse_bars.borrow().iter() {
+                        bar.pulse();
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        let show_toast: Rc<dyn Fn(&str)> = {
+            let toast_label = toast_label.clone();
+            let toast_revealer = toast_revealer.clone();
+            let toast_gen = toast_gen.clone();
+            Rc::new(move |text: &str| {
+                toast_label.set_text(text);
+                toast_revealer.set_reveal_child(true);
+                let next_gen = *toast_gen.borrow() + 1;
+                *toast_gen.borrow_mut() = next_gen;
+
+                let revealer_weak = toast_revealer.downgrade();
+                let toast_gen = toast_gen.clone();
+                glib::timeout_add_local_once(Duration::from_millis(2600), move || {
+                    if *toast_gen.borrow() == next_gen
+                        && let Some(r) = revealer_weak.upgrade()
+                    {
+                        r.set_reveal_child(false);
+                    }
+                });
+            })
+        };
+
+        let format_subtitle = {
+            let dm = download_manager.clone();
+            Rc::new(move |entry: &DownloadEntry| -> String {
+                if entry.status == DownloadStatus::InProgress && dm.is_open_when_done(entry.id) {
+                    return "Will be opened after download finishes".to_string();
+                }
+                match entry.status {
+                    DownloadStatus::Completed => {
+                        format_bytes(entry.total_bytes.max(entry.received_bytes))
+                    }
+                    DownloadStatus::InProgress => {
+                        if entry.total_bytes > 0 {
+                            format!(
+                                "{} / {}",
+                                format_bytes(entry.received_bytes),
+                                format_bytes(entry.total_bytes)
+                            )
+                        } else {
+                            format!("Downloading ({})", format_bytes(entry.received_bytes))
+                        }
+                    }
+                    DownloadStatus::Cancelled => "Cancelled".to_string(),
+                    DownloadStatus::Failed => entry
+                        .error_message
+                        .clone()
+                        .unwrap_or_else(|| "Failed".to_string()),
+                }
+            })
+        };
+
+        let rebuild_with_entries = {
+            let list_box = list_box.clone();
+            let pulse_bars = pulse_bars.clone();
+            let rendered_order = rendered_order.clone();
+            let rendered_cards = rendered_cards.clone();
+            let dm = download_manager.clone();
+            let format_subtitle = format_subtitle.clone();
+            let show_toast = show_toast.clone();
+            Rc::new(move |entries: &[DownloadEntry]| {
+                while let Some(child) = list_box.first_child() {
+                    list_box.remove(&child);
+                }
+                pulse_bars.borrow_mut().clear();
+                rendered_order.borrow_mut().clear();
+                rendered_cards.borrow_mut().clear();
+
+                if entries.is_empty() {
+                    let empty = Label::new(Some("No downloads"));
+                    empty.add_css_class("downloads-empty-label");
+                    empty.set_halign(Align::Center);
+                    empty.set_margin_top(28);
+                    list_box.append(&empty);
+                    return;
+                }
+
+                for entry in entries {
+                    let card = GtkBox::new(Orientation::Vertical, 5);
+                    card.add_css_class("library-download-card");
+
+                    let top_row = GtkBox::new(Orientation::Horizontal, 6);
+                    top_row.set_valign(Align::Center);
+
+                    let text_col = GtkBox::new(Orientation::Vertical, 2);
+                    text_col.set_hexpand(true);
+
+                    let title = Label::new(Some(&entry.filename));
+                    title.set_xalign(0.0);
+                    title.set_ellipsize(pango::EllipsizeMode::End);
+                    title.add_css_class("download-card-title");
+
+                    let subtitle = Label::new(Some(&format_subtitle(entry)));
+                    subtitle.set_xalign(0.0);
+                    subtitle.set_ellipsize(pango::EllipsizeMode::End);
+                    subtitle.add_css_class("download-card-subtitle");
+
+                    text_col.append(&title);
+                    text_col.append(&subtitle);
+                    top_row.append(&text_col);
+
+                    let actions = GtkBox::new(Orientation::Horizontal, 2);
+                    actions.set_valign(Align::Center);
+
+                    if entry.status.is_active() {
+                        let cancel_btn = Button::from_icon_name("process-stop-symbolic");
+                        cancel_btn.set_has_frame(false);
+                        cancel_btn.set_tooltip_text(Some("Cancel"));
+                        cancel_btn.add_css_class("download-action-btn");
+                        let dm = dm.clone();
+                        let id = entry.id;
+                        cancel_btn.connect_clicked(move |_| dm.cancel_download(id));
+                        actions.append(&cancel_btn);
+                    }
+
+                    let folder_btn = Button::from_icon_name("folder-open-symbolic");
+                    folder_btn.set_has_frame(false);
+                    folder_btn.set_tooltip_text(Some("Open File Location"));
+                    folder_btn.add_css_class("download-action-btn");
+                    {
+                        let dm = dm.clone();
+                        let id = entry.id;
+                        folder_btn.connect_clicked(move |_| dm.open_folder(id));
+                    }
+                    actions.append(&folder_btn);
+
+                    top_row.append(&actions);
+                    card.append(&top_row);
+
+                    let progress_bar = if entry.status.is_active() {
+                        let bar = ProgressBar::new();
+                        bar.set_hexpand(true);
+                        bar.add_css_class("download-progress-bar");
+                        if entry.total_bytes > 0 {
+                            let frac = (entry.received_bytes as f64 / entry.total_bytes as f64)
+                                .clamp(0.0, 1.0);
+                            bar.set_fraction(frac);
+                        } else {
+                            bar.set_pulse_step(0.08);
+                            pulse_bars.borrow_mut().push(bar.clone());
+                        }
+                        card.append(&bar);
+                        Some(bar)
+                    } else {
+                        None
+                    };
+
+                    let click = GestureClick::new();
+                    {
+                        let dm = dm.clone();
+                        let show_toast = show_toast.clone();
+                        let subtitle = subtitle.clone();
+                        let id = entry.id;
+                        click.connect_released(move |_, _, _, _| {
+                            if dm.open_file(id) == OpenFileOutcome::QueuedUntilFinished {
+                                subtitle.set_text("Will be opened after download finishes");
+                                show_toast("Will be opened after download finishes");
+                            }
+                        });
+                    }
+                    text_col.add_controller(click);
+
+                    rendered_order.borrow_mut().push(entry.id);
+                    rendered_cards.borrow_mut().insert(
+                        entry.id,
+                        RenderedDownloadCard {
+                            status: entry.status,
+                            had_total: entry.total_bytes > 0,
+                            subtitle,
+                            progress_bar,
+                        },
+                    );
+                    list_box.append(&card);
+                }
+            })
+        };
+
+        let rebuild: Rc<dyn Fn()> = {
+            let dm = download_manager.clone();
+            let search_entry = search_entry.clone();
+            let rebuild_with_entries = rebuild_with_entries.clone();
+            Rc::new(move || {
+                let query = search_entry.text();
+                let entries = dm.list_downloads(query.as_str(), 500);
+                rebuild_with_entries(&entries);
+            })
+        };
+
+        let sync_or_rebuild: Rc<dyn Fn()> = {
+            let dm = download_manager.clone();
+            let search_entry = search_entry.clone();
+            let rendered_order = rendered_order.clone();
+            let rendered_cards = rendered_cards.clone();
+            let rebuild_with_entries = rebuild_with_entries.clone();
+            let format_subtitle = format_subtitle.clone();
+            Rc::new(move || {
+                let query = search_entry.text();
+                let entries = dm.list_downloads(query.as_str(), 500);
+                let new_order: Vec<i64> = entries.iter().map(|e| e.id).collect();
+                let structure_matches = *rendered_order.borrow() == new_order
+                    && entries.iter().all(|e| {
+                        rendered_cards.borrow().get(&e.id).is_some_and(|c| {
+                            c.status == e.status && c.had_total == (e.total_bytes > 0)
+                        })
+                    });
+
+                if !structure_matches {
+                    rebuild_with_entries(&entries);
+                    return;
+                }
+
+                let cards = rendered_cards.borrow();
+                for entry in &entries {
+                    if let Some(card) = cards.get(&entry.id) {
+                        card.subtitle.set_text(&format_subtitle(entry));
+                        if let Some(bar) = &card.progress_bar
+                            && entry.total_bytes > 0
+                        {
+                            let frac = (entry.received_bytes as f64 / entry.total_bytes as f64)
+                                .clamp(0.0, 1.0);
+                            bar.set_fraction(frac);
+                        }
+                    }
+                }
+            })
+        };
+
+        {
+            let rebuild = rebuild.clone();
+            search_entry.connect_search_changed(move |_| {
+                rebuild();
+            });
+        }
+
+        {
+            let dm = download_manager.clone();
+            clear_btn.connect_clicked(move |_| {
+                dm.clear_downloads();
+            });
+        }
+
+        {
+            let root_weak = root.downgrade();
+            let sync_or_rebuild = sync_or_rebuild.clone();
+            download_manager.subscribe(Rc::new(move || {
+                if root_weak.upgrade().is_some() {
+                    sync_or_rebuild();
+                }
+            }));
+        }
+
+        rebuild();
+        (root, rebuild)
     }
 
     fn build_private_history_page() -> GtkBox {
@@ -734,7 +984,8 @@ impl SidePanel {
                 else {
                     return;
                 };
-                let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
+                let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok())
+                else {
                     return;
                 };
 
@@ -768,7 +1019,9 @@ impl SidePanel {
                         list_item.set_selectable(false);
                     }
                     HistoryTimelineItem::Entry(entry) => {
-                        row_entries.borrow_mut().insert(row_key.clone(), entry.clone());
+                        row_entries
+                            .borrow_mut()
+                            .insert(row_key.clone(), entry.clone());
                         let header_row = card_box.first_child().and_downcast::<GtkBox>().unwrap();
                         let favicon_img = header_row.first_child().and_downcast::<Image>().unwrap();
                         let title_lbl = favicon_img.next_sibling().and_downcast::<Label>().unwrap();
@@ -837,7 +1090,8 @@ impl SidePanel {
                 let Some(list_item) = obj.downcast_ref::<ListItem>() else {
                     return;
                 };
-                let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok()) else {
+                let Some(wrapper) = list_item.child().and_then(|c| c.downcast::<GtkBox>().ok())
+                else {
                     return;
                 };
                 if let Some(card_box) = wrapper
@@ -1003,7 +1257,8 @@ impl SidePanel {
             ("Horizontal", TabLayoutMode::Horizontal),
         ];
 
-        let root = GtkBox::new(Orientation::Vertical, 8);
+        let inner = GtkBox::new(Orientation::Vertical, 8);
+        inner.set_margin_end(4);
 
         let snapshot = current_settings.borrow().clone();
 
@@ -1050,6 +1305,7 @@ impl SidePanel {
         let grid = Grid::builder()
             .row_spacing(10)
             .column_spacing(12)
+            .margin_top(6)
             .build();
 
         let js_label = Label::new(Some("JavaScript"));
@@ -1089,15 +1345,15 @@ impl SidePanel {
         grid.attach(&session_label, 0, 3, 1, 1);
         grid.attach(&session_switch, 1, 3, 1, 1);
 
-        root.append(&home_label);
-        root.append(&home_dropdown);
-        root.append(&search_label);
-        root.append(&search_dropdown);
-        root.append(&theme_label);
-        root.append(&theme_dropdown);
-        root.append(&layout_label);
-        root.append(&layout_dropdown);
-        root.append(&grid);
+        inner.append(&home_label);
+        inner.append(&home_dropdown);
+        inner.append(&search_label);
+        inner.append(&search_dropdown);
+        inner.append(&theme_label);
+        inner.append(&theme_dropdown);
+        inner.append(&layout_label);
+        inner.append(&layout_dropdown);
+        inner.append(&grid);
 
         let apply_and_save: Rc<dyn Fn()> = {
             let home_dropdown = home_dropdown.clone();
@@ -1113,14 +1369,8 @@ impl SidePanel {
                 let s_idx = search_dropdown.selected() as usize;
                 let t_idx = theme_dropdown.selected() as usize;
                 let l_idx = layout_dropdown.selected() as usize;
-                let theme = THEME_OPTIONS
-                    .get(t_idx)
-                    .unwrap_or(&THEME_OPTIONS[0])
-                    .1;
-                let tab_layout = LAYOUT_OPTIONS
-                    .get(l_idx)
-                    .unwrap_or(&LAYOUT_OPTIONS[0])
-                    .1;
+                let theme = THEME_OPTIONS.get(t_idx).unwrap_or(&THEME_OPTIONS[0]).1;
+                let tab_layout = LAYOUT_OPTIONS.get(l_idx).unwrap_or(&LAYOUT_OPTIONS[0]).1;
                 let prev = current_settings.borrow().clone();
                 let prev_layout = prev.tab_layout;
                 let updated = AppSettings {
@@ -1191,8 +1441,26 @@ impl SidePanel {
             session_switch.connect_active_notify(move |_| apply());
         }
 
+        let scrolled = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Never)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .vexpand(true)
+            .child(&inner)
+            .build();
+
+        let root = GtkBox::new(Orientation::Vertical, 0);
+        root.set_vexpand(true);
+        root.append(&scrolled);
         root
     }
+}
+
+#[derive(Clone)]
+struct RenderedDownloadCard {
+    status: DownloadStatus,
+    had_total: bool,
+    subtitle: Label,
+    progress_bar: Option<ProgressBar>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

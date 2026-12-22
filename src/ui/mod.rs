@@ -1,12 +1,12 @@
 pub mod autocomplete;
 pub mod clear_data_dialog;
-pub mod downloads_page;
 pub mod downloads_popover;
 pub mod find_bar;
+pub mod library_sidebar;
 pub mod more_options_popover;
 pub mod permission_prompt;
 pub mod popover_anim;
 pub mod popup;
-pub mod side_panel;
 pub mod tab_sidebar;
+pub mod theme;
 pub mod window;

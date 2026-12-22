@@ -1,0 +1,341 @@
+use std::cell::RefCell;
+
+use gtk4::prelude::*;
+use gtk4::{CssProvider, InterfaceColorScheme, gdk, gio};
+
+use crate::db::models::ThemeMode;
+
+const DARK_CSS: &str = "
+@define-color window_bg_color #111111;
+@define-color view_bg_color #111111;
+@define-color headerbar_bg_color #111111;
+@define-color popover_bg_color #161616;
+@define-color dialog_bg_color #141414;
+@define-color card_bg_color #1a1a1a;
+
+window,
+window.background,
+window.csd,
+headerbar,
+.tab-strip-row,
+.library-rail,
+.library-content,
+.library-horizontal-panel,
+.tab-sidebar,
+.top-window-controls,
+.clear-data-dialog {
+    background-color: #111111;
+    background-image: none;
+}
+
+/* Floating menus, popovers, and context menus */
+popover,
+popover.background,
+popover.menu {
+    background: transparent;
+}
+popover > contents,
+popover.background > contents,
+popover.menu > contents,
+.autocomplete-popover > contents,
+.downloads-popover > contents,
+.more-options-popover > contents,
+.history-context-popover > contents {
+    background-color: #161616;
+    background-image: none;
+    color: @window_fg_color;
+    border: 1px solid alpha(white, 0.10);
+    box-shadow: 0 6px 20px alpha(black, 0.65);
+}
+popover > arrow,
+popover.background > arrow,
+popover.menu > arrow {
+    background-color: #161616;
+    border: 1px solid alpha(white, 0.10);
+}
+popover separator,
+popover.menu separator {
+    background-color: alpha(white, 0.08);
+}
+popover.menu modelbutton,
+.history-context-btn {
+    background-color: transparent;
+    background-image: none;
+    color: @window_fg_color;
+    border: none;
+    box-shadow: none;
+}
+popover.menu modelbutton:hover,
+popover.menu modelbutton:selected,
+.history-context-btn:hover {
+    background-color: alpha(white, 0.09);
+}
+popover.menu modelbutton:active,
+.history-context-btn:active {
+    background-color: alpha(white, 0.14);
+}
+button.destructive-action.history-context-btn {
+    background-color: transparent;
+    background-image: none;
+    color: #ff7b7b;
+}
+button.destructive-action.history-context-btn:hover {
+    background-color: #432022;
+}
+
+/* Dropdowns and their popup lists */
+dropdown > button,
+dropdown > button.toggle {
+    background-color: #1a1a1a;
+    background-image: none;
+    color: @window_fg_color;
+    border: 1px solid alpha(white, 0.10);
+    box-shadow: none;
+}
+dropdown > button:hover,
+dropdown > button.toggle:hover {
+    background-color: #222222;
+}
+dropdown > button:active,
+dropdown > button:checked,
+dropdown > button.toggle:checked {
+    background-color: #262626;
+}
+dropdown popover > contents {
+    background-color: #161616;
+    background-image: none;
+    border: 1px solid alpha(white, 0.10);
+    box-shadow: 0 6px 20px alpha(black, 0.65);
+}
+dropdown popover listview,
+dropdown popover listview.view {
+    background-color: transparent;
+    color: @window_fg_color;
+}
+dropdown popover listview > row {
+    background-color: transparent;
+    border-radius: 6px;
+}
+dropdown popover listview > row:hover {
+    background-color: alpha(white, 0.09);
+}
+dropdown popover listview > row:selected {
+    background-color: alpha(white, 0.14);
+}
+
+/* Tooltips */
+tooltip,
+tooltip.background {
+    background-color: #161616;
+    background-image: none;
+    color: @window_fg_color;
+    border: 1px solid alpha(white, 0.10);
+    border-radius: 8px;
+}
+
+/* Entries, switches, and existing dark overrides */
+entry {
+    background-color: alpha(white, 0.07);
+    color: @window_fg_color;
+}
+.history-search {
+    background-color: alpha(@window_fg_color, 0.08);
+}
+.clear-data-option-row {
+    background-color: #181818;
+    border: 1px solid alpha(white, 0.06);
+}
+button.destructive-action.history-clear-btn,
+.history-clear-btn {
+    background-color: #432022;
+    background-image: none;
+}
+.history-list-fade {
+    background-image: linear-gradient(to top, #111111 0%, alpha(#111111, 0.0) 100%);
+}
+";
+
+const PRIVATE_CSS: &str = "
+window.private-window,
+window.private-window.background,
+window.private-window.csd,
+window.private-window headerbar,
+window.private-window .tab-strip-row,
+window.private-window .library-rail,
+window.private-window .library-content,
+window.private-window .library-horizontal-panel,
+window.private-window .tab-sidebar,
+window.private-window .top-window-controls,
+window.private-window .clear-data-dialog {
+    background-color: #181024;
+    background-image: none;
+    color: #f3efff;
+}
+
+window.private-window popover,
+window.private-window popover.background,
+window.private-window popover.menu {
+    background: transparent;
+}
+
+window.private-window popover > contents,
+window.private-window popover.background > contents,
+window.private-window popover.menu > contents,
+window.private-window .autocomplete-popover > contents,
+window.private-window .downloads-popover > contents,
+window.private-window .more-options-popover > contents,
+window.private-window .history-context-popover > contents {
+    background-color: #211633;
+    background-image: none;
+    color: #f3efff;
+    border: 1px solid alpha(#c4b5fd, 0.16);
+    box-shadow: 0 6px 20px alpha(black, 0.65);
+}
+
+window.private-window popover > arrow,
+window.private-window popover.background > arrow,
+window.private-window popover.menu > arrow {
+    background-color: #211633;
+    border: 1px solid alpha(#c4b5fd, 0.16);
+}
+
+window.private-window .history-context-btn,
+window.private-window popover.menu modelbutton {
+    background-color: transparent;
+    background-image: none;
+    color: #f3efff;
+    border: none;
+    box-shadow: none;
+}
+
+window.private-window .history-context-btn:hover,
+window.private-window popover.menu modelbutton:hover,
+window.private-window popover.menu modelbutton:selected {
+    background-color: alpha(#c4b5fd, 0.12);
+}
+
+window.private-window .history-context-btn:active,
+window.private-window popover.menu modelbutton:active {
+    background-color: alpha(#c4b5fd, 0.18);
+}
+
+window.private-window entry {
+    background-color: alpha(#c4b5fd, 0.10);
+    color: #f3efff;
+}
+
+window.private-window entry placeholder {
+    color: alpha(#f3efff, 0.55);
+}
+
+window.private-window .browser-tab:hover,
+window.private-window .browser-tab.vertical-tab:hover,
+window.private-window .new-tab-vertical-btn:hover,
+window.private-window .tab-sidebar button:hover,
+window.private-window .library-rail-btn:hover {
+    background-color: alpha(#c4b5fd, 0.10);
+}
+
+window.private-window .browser-tab.active-tab,
+window.private-window .browser-tab.vertical-tab.active-tab,
+window.private-window .library-rail-btn.active {
+    background-color: alpha(#c4b5fd, 0.18);
+}
+
+window.private-window .find-bar {
+    background-color: #211633;
+    border: 1px solid alpha(#c4b5fd, 0.20);
+    color: #f3efff;
+}
+
+window.private-window .private-history-empty-icon {
+    opacity: 0.65;
+    color: #c4b5fd;
+}
+
+window.private-window .private-history-empty-label {
+    opacity: 0.80;
+    font-size: 0.92em;
+    color: #f3efff;
+}
+
+window.private-window .history-list-fade {
+    background-image: linear-gradient(to top, #181024 0%, alpha(#181024, 0.0) 100%);
+}
+";
+
+thread_local! {
+    static DARK_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+    static PRIVATE_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+}
+
+pub fn ensure_private_css_installed() {
+    PRIVATE_CSS_PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            let p = CssProvider::new();
+            p.load_from_string(PRIVATE_CSS);
+            if let Some(display) = gdk::Display::default() {
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &p,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 2,
+                );
+            }
+            *slot = Some(p);
+        }
+    });
+}
+
+fn is_system_dark(gtk_settings: &gtk4::Settings) -> bool {
+    if gtk_settings.gtk_interface_color_scheme() == InterfaceColorScheme::Dark
+        || gtk_settings
+            .gtk_theme_name()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("dark"))
+    {
+        return true;
+    }
+    gio::SettingsSchemaSource::default()
+        .and_then(|s| s.lookup("org.gnome.desktop.interface", true))
+        .is_some_and(|_| {
+            gio::Settings::new("org.gnome.desktop.interface").string("color-scheme")
+                == "prefer-dark"
+        })
+}
+
+pub fn apply_theme(theme: ThemeMode) {
+    let Some(gtk_settings) = gtk4::Settings::default() else {
+        return;
+    };
+    match theme {
+        ThemeMode::Device => gtk_settings.reset_property("gtk-interface-color-scheme"),
+        ThemeMode::Light => {
+            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Light);
+        }
+        ThemeMode::Dark => {
+            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Dark);
+        }
+    }
+
+    let use_dark = match theme {
+        ThemeMode::Dark => true,
+        ThemeMode::Light => false,
+        ThemeMode::Device => is_system_dark(&gtk_settings),
+    };
+
+    DARK_CSS_PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let p = CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &p,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+                );
+            }
+            p
+        });
+        provider.load_from_string(if use_dark { DARK_CSS } else { "" });
+    });
+}

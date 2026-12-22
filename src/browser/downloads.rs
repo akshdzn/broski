@@ -12,6 +12,8 @@ use webkit6::{Download, NetworkSession};
 use crate::db::Database;
 use crate::db::models::{DownloadEntry, DownloadStatus};
 
+pub const DOWNLOADS_PAGE_URL: &str = "broski://downloads";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenFileOutcome {
     Opened,

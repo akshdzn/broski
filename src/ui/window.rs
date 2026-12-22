@@ -16,7 +16,7 @@ use crate::browser::autocomplete::{
     MAX_SEARCH_SUGGESTIONS, Suggestion, SuggestionKind, collect_local_suggestions,
     fetch_search_suggestions_sync, should_fetch_remote_suggestions,
 };
-use crate::browser::downloads::DownloadManager;
+use crate::browser::downloads::{DOWNLOADS_PAGE_URL, DownloadManager};
 use crate::browser::permissions::{PermissionDecision, PermissionKind, normalize_origin};
 use crate::browser::tab::{
     BrowserTab, FindState, PageSecurity, TabCallbacks, format_zoom_percent, is_default_zoom,
@@ -25,14 +25,14 @@ use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, SessionTab, TabLayoutMode};
 use crate::ui::autocomplete::AutocompletePopup;
-use crate::ui::downloads_page::DOWNLOADS_PAGE_URL;
 use crate::ui::downloads_popover::DownloadsPopover;
 use crate::ui::find_bar::FindBar;
+use crate::ui::library_sidebar::{LibrarySection, LibrarySidebar};
 use crate::ui::more_options_popover::MoreOptionsPopover;
 use crate::ui::permission_prompt::PermissionPromptPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
-use crate::ui::side_panel::{SidePanel, apply_theme, ensure_private_css_installed};
 use crate::ui::tab_sidebar::{TabSidebar, attach_new_tab_context_menu};
+use crate::ui::theme::{apply_theme, ensure_private_css_installed};
 
 const BROWSER_CSS: &str = "
 window.csd {
@@ -84,10 +84,65 @@ headerbar {
     outline: none;
     border: none;
 }
-.side-panel {
+.library-rail {
     background-color: @window_bg_color;
+    border-right: 1px solid alpha(@window_fg_color, 0.08);
+    padding: 8px 6px;
+}
+.library-rail-btn {
+    padding: 10px 4px;
+    border-radius: 10px;
+    background-color: transparent;
+    background-image: none;
     border: none;
-    padding: 8px 8px 8px 0;
+    box-shadow: none;
+    opacity: 0.72;
+}
+.library-rail-btn:hover {
+    background-color: alpha(@window_fg_color, 0.08);
+    opacity: 0.95;
+}
+.library-rail-btn.active {
+    background-color: alpha(@window_fg_color, 0.14);
+    opacity: 1.0;
+}
+.library-rail-label {
+    font-size: 0.74em;
+    font-weight: 600;
+}
+.library-back-btn {
+    padding: 8px;
+    min-width: 32px;
+    min-height: 32px;
+    border-radius: 8px;
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    opacity: 0.78;
+}
+.library-back-btn:hover {
+    background-color: alpha(@window_fg_color, 0.08);
+    opacity: 1.0;
+}
+.library-back-btn:active {
+    background-color: alpha(@window_fg_color, 0.14);
+}
+.library-content {
+    background-color: transparent;
+}
+.library-header-title {
+    font-size: 1.05em;
+    font-weight: 700;
+}
+.library-empty-title {
+    font-size: 1.0em;
+    font-weight: 600;
+}
+.library-horizontal-panel {
+    background-color: @window_bg_color;
+    border-right: 1px solid alpha(@window_fg_color, 0.08);
+    padding: 8px;
 }
 .webview-stack {
     border-radius: 8px;
@@ -467,44 +522,19 @@ button.more-options-quick-btn:active {
     opacity: 0.6;
     font-size: 0.9em;
 }
-.downloads-page {
-    background-color: @window_bg_color;
-}
-.downloads-page-title {
-    font-size: 1.45em;
-    font-weight: 700;
-}
-.downloads-page-search {
-    border: none;
-    border-radius: 8px;
-    background-color: alpha(@window_fg_color, 0.08);
-    box-shadow: none;
-}
-.downloads-page-clear {
-    padding: 6px 14px;
-    border-radius: 8px;
-    background-color: alpha(@window_fg_color, 0.08);
-    font-weight: 600;
-}
-.downloads-page-clear:hover {
-    background-color: alpha(@window_fg_color, 0.13);
-}
-.downloads-page-clear:active {
-    background-color: alpha(@window_fg_color, 0.18);
-}
-.downloads-page-card {
-    padding: 12px 14px;
+.library-download-card {
+    padding: 9px 10px;
     border-radius: 10px;
-    background-color: alpha(@window_fg_color, 0.055);
+    background-color: alpha(@window_fg_color, 0.05);
 }
-.downloads-page-card:hover {
-    background-color: alpha(@window_fg_color, 0.085);
+.library-download-card:hover {
+    background-color: alpha(@window_fg_color, 0.09);
 }
-.downloads-page-toast {
-    padding: 6px 14px;
+.library-download-toast {
+    padding: 5px 12px;
     border-radius: 999px;
     background-color: alpha(@window_fg_color, 0.12);
-    font-size: 0.88em;
+    font-size: 0.82em;
     font-weight: 500;
 }
 .history-list {
@@ -667,6 +697,8 @@ button.more-options-quick-btn:active {
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
+type OpenLibraryCallback = Rc<RefCell<Option<Rc<dyn Fn(LibrarySection)>>>>;
+type LibraryOpenChangedCallback = Rc<RefCell<Option<Rc<dyn Fn(bool)>>>>;
 type LayoutChangedCallback = Rc<RefCell<Option<Rc<dyn Fn(TabLayoutMode)>>>>;
 type ToggleCompactCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type NewTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
@@ -692,7 +724,7 @@ pub struct BrowserWindow {
     tab_sidebar: TabSidebar,
     window_controls_revealer: Revealer,
     stack: Stack,
-    side_panel: SidePanel,
+    library_sidebar: LibrarySidebar,
     back_btn: Button,
     forward_btn: Button,
     reload_btn: Button,
@@ -809,8 +841,8 @@ impl BrowserWindow {
         let new_tab_btn = Button::from_icon_name("list-add-symbolic");
         new_tab_btn.set_tooltip_text(Some("New Tab (Ctrl+T)"));
 
-        let sidebar_btn = Button::from_icon_name("open-menu-symbolic");
-        sidebar_btn.set_tooltip_text(Some("Toggle Sidebar (History & Settings)"));
+        let sidebar_btn = Button::from_icon_name("preferences-other-symbolic");
+        sidebar_btn.set_tooltip_text(Some("Toggle Library (History, Bookmarks, Downloads, Settings)"));
 
         let downloads_btn = Button::from_icon_name("folder-download-symbolic");
         downloads_btn.set_tooltip_text(Some("Downloads"));
@@ -848,7 +880,7 @@ impl BrowserWindow {
         zoom_btn.set_tooltip_text(Some("Reset zoom to 100% (Ctrl+0)"));
         zoom_btn.add_css_class("url-zoom-btn");
 
-        let more_options_btn = Button::from_icon_name("preferences-other-symbolic");
+        let more_options_btn = Button::from_icon_name("view-more-symbolic");
         more_options_btn.set_has_frame(false);
         more_options_btn.set_valign(Align::Center);
         more_options_btn.set_focus_on_click(false);
@@ -883,7 +915,7 @@ impl BrowserWindow {
             })
         });
 
-        // 4. Main content area: [ TabSidebar | (ProgressBar + WebView Stack) | SidePanel ]
+        // 4. Main content area: [ LibraryRail | TabSidebar (or HorizontalLibrary) | (ProgressBar + WebView Stack) ]
         let stack = Stack::new();
         stack.set_hexpand(true);
         stack.set_vexpand(true);
@@ -899,6 +931,8 @@ impl BrowserWindow {
 
         // Temporary placeholder callbacks; replaced once BrowserWindow is constructed
         let open_url_cb: OpenUrlCallback = Rc::new(RefCell::new(None));
+        let open_library_cb: OpenLibraryCallback = Rc::new(RefCell::new(None));
+        let library_open_changed_cb: LibraryOpenChangedCallback = Rc::new(RefCell::new(None));
         let layout_changed_cb: LayoutChangedCallback = Rc::new(RefCell::new(None));
         let toggle_compact_cb: ToggleCompactCallback = Rc::new(RefCell::new(None));
         let new_tab_cb: NewTabCallback = Rc::new(RefCell::new(None));
@@ -1006,16 +1040,17 @@ impl BrowserWindow {
         );
 
         let downloads_popover = DownloadsPopover::new(download_manager.clone(), {
-            let open_url_cb = open_url_cb.clone();
+            let open_library_cb = open_library_cb.clone();
             Rc::new(move || {
-                if let Some(cb) = open_url_cb.borrow().as_ref() {
-                    cb(DOWNLOADS_PAGE_URL);
+                if let Some(cb) = open_library_cb.borrow().as_ref() {
+                    cb(LibrarySection::Downloads);
                 }
             })
         });
 
-        let side_panel = SidePanel::new(
+        let library_sidebar = LibrarySidebar::new(
             db.clone(),
+            download_manager.clone(),
             app_settings.clone(),
             webkit_settings.clone(),
             is_private,
@@ -1032,6 +1067,14 @@ impl BrowserWindow {
                 Rc::new(move |mode| {
                     if let Some(cb) = layout_changed_cb.borrow().as_ref() {
                         cb(mode);
+                    }
+                })
+            },
+            {
+                let library_open_changed_cb = library_open_changed_cb.clone();
+                Rc::new(move |is_open| {
+                    if let Some(cb) = library_open_changed_cb.borrow().as_ref() {
+                        cb(is_open);
                     }
                 })
             },
@@ -1073,9 +1116,10 @@ impl BrowserWindow {
         let content_row = GtkBox::new(Orientation::Horizontal, 0);
         content_row.set_hexpand(true);
         content_row.set_vexpand(true);
+        content_row.append(&library_sidebar.rail_revealer);
+        content_row.append(&library_sidebar.horizontal_revealer);
         content_row.append(&tab_sidebar.root);
         content_row.append(&content_overlay);
-        content_row.append(&side_panel.revealer);
 
         // Full-width top bar revealed when hovering the top 8px of the chrome;
         // expands top padding across the entire window, shows controls, and acts as a drag handle.
@@ -1262,7 +1306,7 @@ impl BrowserWindow {
             tab_sidebar,
             window_controls_revealer,
             stack,
-            side_panel,
+            library_sidebar,
             back_btn,
             forward_btn,
             reload_btn,
@@ -1295,6 +1339,27 @@ impl BrowserWindow {
         {
             let b = browser.clone();
             *open_url_cb.borrow_mut() = Some(Rc::new(move |url| b.open_tab(url)));
+        }
+        {
+            let b = browser.clone();
+            *open_library_cb.borrow_mut() = Some(Rc::new(move |section| {
+                b.library_sidebar.open_section(section);
+            }));
+        }
+        {
+            let b = browser.clone();
+            *library_open_changed_cb.borrow_mut() = Some(Rc::new(move |is_open| {
+                b.tab_sidebar.set_library_mode(is_open);
+                b.sidebar_btn.set_visible(!is_open);
+                if is_open {
+                    b.autocomplete.hide();
+                    if b.app_settings.borrow().tab_layout == TabLayoutMode::Vertical
+                        && b.tab_sidebar.is_compact()
+                    {
+                        b.toggle_compact_sidebar();
+                    }
+                }
+            }));
         }
         {
             let b = browser.clone();
@@ -1465,6 +1530,8 @@ impl BrowserWindow {
         self.more_options_popover.unparent();
         self.permission_prompt.unparent();
         let is_vertical = mode == TabLayoutMode::Vertical;
+        self.library_sidebar
+            .set_layout_mode(is_vertical, self.tab_sidebar.library_slot());
         if is_vertical {
             self.tab_bar_row.set_visible(false);
             self.header_bar.set_title_widget(None::<&gtk4::Widget>);
@@ -1587,7 +1654,7 @@ impl BrowserWindow {
             self.window_controls_revealer.set_visible(false);
             self.tab_bar_row.set_visible(false);
             self.tab_sidebar.root.set_visible(false);
-            self.side_panel.revealer.set_visible(false);
+            self.library_sidebar.set_fullscreen_hidden(true);
             self.stack.set_margin_top(0);
             self.stack.set_margin_bottom(0);
             self.stack.set_margin_start(0);
@@ -1595,7 +1662,7 @@ impl BrowserWindow {
         } else {
             self.window.remove_css_class("fullscreen-window");
             self.stack.remove_css_class("fullscreen-stack");
-            self.side_panel.revealer.set_visible(true);
+            self.library_sidebar.set_fullscreen_hidden(false);
             self.stack.set_margin_bottom(8);
             self.stack.set_margin_end(8);
             if self.app_settings.borrow().tab_layout == TabLayoutMode::Vertical {
@@ -1835,6 +1902,10 @@ impl BrowserWindow {
                     &settings.search_engine,
                     &settings.homepage,
                 );
+                if target.starts_with(DOWNLOADS_PAGE_URL) {
+                    b.library_sidebar.open_section(LibrarySection::Downloads);
+                    return;
+                }
                 b.with_active_tab(|t| {
                     t.load_uri(&target);
                     t.content_stack.grab_focus();
@@ -1843,8 +1914,8 @@ impl BrowserWindow {
         }
 
         {
-            let sp = self.side_panel.clone();
-            self.sidebar_btn.connect_clicked(move |_| sp.toggle());
+            let ls = self.library_sidebar.clone();
+            self.sidebar_btn.connect_clicked(move |_| ls.toggle());
         }
 
         {
@@ -2023,12 +2094,25 @@ impl BrowserWindow {
             );
         }
         {
-            let sp = self.side_panel.clone();
-            add_action("history", Rc::new(move || sp.toggle_page("history")));
+            let ls = self.library_sidebar.clone();
+            add_action(
+                "history",
+                Rc::new(move || ls.toggle_section(LibrarySection::History)),
+            );
         }
         {
-            let sp = self.side_panel.clone();
-            add_action("settings", Rc::new(move || sp.toggle_page("settings")));
+            let ls = self.library_sidebar.clone();
+            add_action(
+                "downloads",
+                Rc::new(move || ls.toggle_section(LibrarySection::Downloads)),
+            );
+        }
+        {
+            let ls = self.library_sidebar.clone();
+            add_action(
+                "settings",
+                Rc::new(move || ls.toggle_section(LibrarySection::Settings)),
+            );
         }
         {
             let b = self.clone();
@@ -2201,15 +2285,8 @@ impl BrowserWindow {
     }
 
     pub fn open_tab(&self, uri: &str) {
-        if uri.starts_with(DOWNLOADS_PAGE_URL)
-            && let Some(existing_id) = self
-                .tabs
-                .borrow()
-                .iter()
-                .find(|t| t.current_uri().is_some_and(|u| u.starts_with(DOWNLOADS_PAGE_URL)))
-                .map(|t| t.id)
-        {
-            self.activate_tab(existing_id);
+        if uri.starts_with(DOWNLOADS_PAGE_URL) {
+            self.library_sidebar.open_section(LibrarySection::Downloads);
             return;
         }
 
