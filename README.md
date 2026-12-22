@@ -1,5 +1,7 @@
 # broski
-lightweight linux browser. WIP
+A lightweight linux browser that uses webkit6 to render its webpages and gtk4 for the ui.
+Designed to be invisible and smooth.
+> Currently in heavy developement
 
 ## Todo
 
