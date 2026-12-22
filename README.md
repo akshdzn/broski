@@ -12,7 +12,7 @@ lightweight linux browser. WIP
 - [ ] folders
 - [ ] pinned tabs
 
-### Basic Browser Functionality
+### Basic Browser Functionality (Complete)
 
 - [x] Tab management (create, switch, close tabs; horizontal & vertical/compact sidebar layouts)
 - [x] Navigation controls (back, forward, reload/stop, address bar)
