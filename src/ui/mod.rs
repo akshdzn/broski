@@ -7,6 +7,7 @@ pub mod more_options_popover;
 pub mod permission_prompt;
 pub mod popover_anim;
 pub mod popup;
+pub mod screenshot_overlay;
 pub mod tab_sidebar;
 pub mod theme;
 pub mod window;

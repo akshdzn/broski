@@ -248,6 +248,12 @@ window.private-window .find-bar {
     color: #f3efff;
 }
 
+window.private-window .screenshot-toolbar {
+    background-color: #211633;
+    border: 1px solid alpha(#c4b5fd, 0.08);
+    color: #f3efff;
+}
+
 window.private-window .private-history-empty-icon {
     opacity: 0.65;
     color: #c4b5fd;

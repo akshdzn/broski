@@ -192,6 +192,7 @@ impl TabSidebar {
         library_handle.set_child(Some(&library_slot));
 
         let content_stack = Stack::new();
+        content_stack.set_hhomogeneous(false);
         content_stack.set_vexpand(true);
         content_stack.set_hexpand(true);
         content_stack.add_named(&tabs_page, Some("tabs"));

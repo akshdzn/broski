@@ -40,6 +40,7 @@ impl MoreOptionsPopover {
     pub fn new(
         on_open_inspector: Rc<dyn Fn()>,
         on_find_in_page: Rc<dyn Fn()>,
+        on_screenshot: Rc<dyn Fn()>,
         on_print: Rc<dyn Fn()>,
         on_set_permission: SetPermissionCallback,
     ) -> Self {
@@ -84,6 +85,12 @@ impl MoreOptionsPopover {
                 btn.connect_clicked(move |_| {
                     let on_find_in_page = on_find_in_page.clone();
                     animator.popdown_then(move || on_find_in_page());
+                });
+            } else if icon_name == "camera-photo-symbolic" {
+                let on_screenshot = on_screenshot.clone();
+                btn.connect_clicked(move |_| {
+                    let on_screenshot = on_screenshot.clone();
+                    animator.popdown_then(move || on_screenshot());
                 });
             } else if icon_name == "document-print-symbolic" {
                 let on_print = on_print.clone();

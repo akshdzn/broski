@@ -31,6 +31,7 @@ use crate::ui::library_sidebar::{LibrarySection, LibrarySidebar};
 use crate::ui::more_options_popover::MoreOptionsPopover;
 use crate::ui::permission_prompt::PermissionPromptPopover;
 use crate::ui::popup::{PopupWindow, is_popup_window};
+use crate::ui::screenshot_overlay::ScreenshotOverlay;
 use crate::ui::tab_sidebar::{TabSidebar, attach_new_tab_context_menu};
 use crate::ui::theme::{apply_theme, ensure_private_css_installed};
 
@@ -694,6 +695,63 @@ button.more-options-quick-btn:active {
 .find-bar-btn:disabled {
     opacity: 0.35;
 }
+.screenshot-toolbar {
+    background-color: @window_bg_color;
+    border: 1px solid alpha(@window_fg_color, 0.06);
+    border-radius: 14px;
+    padding: 6px;
+    box-shadow: 0 10px 28px alpha(black, 0.42), 0 2px 6px alpha(black, 0.22);
+}
+.screenshot-action-btn {
+    padding: 7px 14px;
+    border-radius: 10px;
+    border: none;
+    background-image: none;
+    box-shadow: none;
+    font-weight: 600;
+    font-size: 0.92em;
+    transition: background-color 140ms ease;
+}
+.screenshot-primary-btn {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+}
+.screenshot-primary-btn:hover {
+    background-color: shade(@accent_bg_color, 1.12);
+}
+.screenshot-primary-btn:active {
+    background-color: shade(@accent_bg_color, 0.92);
+}
+.screenshot-secondary-btn {
+    background-color: alpha(@window_fg_color, 0.08);
+    color: @window_fg_color;
+}
+.screenshot-secondary-btn:hover {
+    background-color: alpha(@window_fg_color, 0.14);
+}
+.screenshot-secondary-btn:active {
+    background-color: alpha(@window_fg_color, 0.20);
+}
+.screenshot-sep {
+    background-color: alpha(@window_fg_color, 0.14);
+    margin-left: 2px;
+    margin-right: 2px;
+}
+.screenshot-cancel-btn {
+    min-width: 30px;
+    min-height: 30px;
+    padding: 0 6px;
+    border-radius: 9px;
+    background: none;
+    border: none;
+    box-shadow: none;
+}
+.screenshot-cancel-btn:hover {
+    background-color: alpha(@window_fg_color, 0.12);
+}
+.screenshot-cancel-btn:active {
+    background-color: alpha(@window_fg_color, 0.18);
+}
 ";
 
 type OpenUrlCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
@@ -706,6 +764,7 @@ type NewPrivateTabCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type SuggestionActivateCallback = Rc<RefCell<Option<Rc<dyn Fn(&Suggestion)>>>>;
 type OpenInspectorCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindInPageCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+type ScreenshotCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type PrintCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindQueryCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 type FindActionCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
@@ -737,6 +796,7 @@ pub struct BrowserWindow {
     more_options_popover: MoreOptionsPopover,
     permission_prompt: PermissionPromptPopover,
     find_bar: FindBar,
+    screenshot_overlay: ScreenshotOverlay,
     url_entry: Entry,
     url_overlay: Overlay,
     zoom_btn: Button,
@@ -939,6 +999,7 @@ impl BrowserWindow {
         let new_private_tab_cb: NewPrivateTabCallback = Rc::new(RefCell::new(None));
         let open_inspector_cb: OpenInspectorCallback = Rc::new(RefCell::new(None));
         let find_in_page_cb: FindInPageCallback = Rc::new(RefCell::new(None));
+        let screenshot_cb: ScreenshotCallback = Rc::new(RefCell::new(None));
         let print_cb: PrintCallback = Rc::new(RefCell::new(None));
         let find_query_cb: FindQueryCallback = Rc::new(RefCell::new(None));
         let find_next_cb: FindActionCallback = Rc::new(RefCell::new(None));
@@ -958,6 +1019,14 @@ impl BrowserWindow {
                 let find_in_page_cb = find_in_page_cb.clone();
                 Rc::new(move || {
                     if let Some(cb) = find_in_page_cb.borrow().as_ref() {
+                        cb();
+                    }
+                })
+            },
+            {
+                let screenshot_cb = screenshot_cb.clone();
+                Rc::new(move || {
+                    if let Some(cb) = screenshot_cb.borrow().as_ref() {
                         cb();
                     }
                 })
@@ -1107,11 +1176,14 @@ impl BrowserWindow {
             },
         );
 
+        let screenshot_overlay = ScreenshotOverlay::new();
+
         let content_overlay = Overlay::new();
         content_overlay.set_hexpand(true);
         content_overlay.set_vexpand(true);
         content_overlay.set_child(Some(&stack));
         content_overlay.add_overlay(&find_bar.revealer);
+        content_overlay.add_overlay(&screenshot_overlay.root);
 
         let content_row = GtkBox::new(Orientation::Horizontal, 0);
         content_row.set_hexpand(true);
@@ -1319,6 +1391,7 @@ impl BrowserWindow {
             more_options_popover,
             permission_prompt,
             find_bar,
+            screenshot_overlay,
             url_entry,
             url_overlay,
             zoom_btn,
@@ -1398,6 +1471,12 @@ impl BrowserWindow {
             let b = browser.clone();
             *find_in_page_cb.borrow_mut() = Some(Rc::new(move || {
                 b.open_find_bar();
+            }));
+        }
+        {
+            let b = browser.clone();
+            *screenshot_cb.borrow_mut() = Some(Rc::new(move || {
+                b.open_screenshot_overlay();
             }));
         }
         {
@@ -1529,6 +1608,7 @@ impl BrowserWindow {
         self.downloads_popover.unparent();
         self.more_options_popover.unparent();
         self.permission_prompt.unparent();
+        self.screenshot_overlay.cancel();
         let is_vertical = mode == TabLayoutMode::Vertical;
         self.library_sidebar
             .set_layout_mode(is_vertical, self.tab_sidebar.library_slot());
@@ -1647,6 +1727,7 @@ impl BrowserWindow {
             self.downloads_popover.unparent();
             self.more_options_popover.unparent();
             self.permission_prompt.unparent();
+            self.screenshot_overlay.cancel();
             self.window.add_css_class("fullscreen-window");
             self.stack.add_css_class("fullscreen-stack");
             self.header_bar.set_visible(false);
@@ -2481,6 +2562,16 @@ impl BrowserWindow {
         if !query.is_empty() {
             self.with_active_tab(|t| t.find_text(&query));
         }
+    }
+
+    fn open_screenshot_overlay(&self) {
+        self.autocomplete.hide();
+        self.close_find_bar();
+        let window = self.window.clone().upcast::<gtk4::Window>();
+        let overlay = self.screenshot_overlay.clone();
+        self.with_active_tab(|t| {
+            overlay.open(&t.web_view, &window);
+        });
     }
 
     fn close_find_bar(&self) {
