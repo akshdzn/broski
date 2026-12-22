@@ -4,6 +4,8 @@ lightweight linux browser. WIP
 ## Todo
 
 - [x] resolve logins (fix popups)
+- [ ] nightly builds
+- [ ] in app updater
 - [ ] custom start screen
 - [ ] profiles
 - [ ] memory saver
@@ -31,4 +33,4 @@ lightweight linux browser. WIP
 - [x] Session restore & reopen closed tab (`Ctrl+Shift+T`, restore tabs on startup)
 - [x] Site permissions prompts (camera, microphone, geolocation, notifications)
 - [x] Custom context menu actions (open in new tab, copy link, save image, inspect)
-- [ ] Bookmarks / favorites (save, organize, and quick-access bar or panel)
+- [x] Bookmarks / favorites (save, quick-access bar or panel)
