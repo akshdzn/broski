@@ -2853,7 +2853,8 @@ impl BrowserWindow {
 
         if tabs.is_empty() {
             drop(tabs);
-            self.window.close();
+            self.active_tab_id.set(None);
+            self.open_homepage();
             return;
         }
 
