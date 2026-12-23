@@ -25,7 +25,7 @@ use crate::browser::tab::{
 };
 use crate::browser::url::normalize_input;
 use crate::db::Database;
-use crate::db::models::{AppSettings, SessionTab, TabLayoutMode};
+use crate::db::models::{AppSettings, SessionTab, TabLayoutMode, memory_saver_timeout_secs};
 use crate::ui::autocomplete::AutocompletePopup;
 use crate::ui::downloads_popover::DownloadsPopover;
 use crate::ui::find_bar::FindBar;
@@ -72,6 +72,9 @@ headerbar {
     background-color: alpha(white, 0.05);
     font-weight: bold;
     opacity: 1.0;
+}
+.browser-tab.sleeping-tab {
+    opacity: 0.45;
 }
 .browser-tab.tab-enter-left,
 .browser-tab.active-tab.tab-enter-left,
@@ -908,6 +911,7 @@ impl BrowserWindow {
         webkit_settings.set_enable_developer_extras(initial_settings.enable_developer_extras);
         webkit_settings.set_enable_media_stream(true);
         webkit_settings.set_enable_webrtc(true);
+        webkit_settings.set_enable_page_cache(!initial_settings.memory_saver);
 
         if !is_private
             && let Some(session) = webkit6::NetworkSession::default()
@@ -1612,20 +1616,34 @@ impl BrowserWindow {
 
     pub fn open_initial_tabs(&self) {
         if !self.is_private && self.app_settings.borrow().session_restore {
-            let saved = self.db.load_session_tabs().unwrap_or_default();
-            let mut active_id_to_select = None;
-            let mut opened_any = false;
-            for entry in saved {
-                if entry.url.is_empty() {
-                    continue;
+            let saved: Vec<SessionTab> = self
+                .db
+                .load_session_tabs()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|e| !e.url.is_empty())
+                .collect();
+            if !saved.is_empty() {
+                let active_idx = saved
+                    .iter()
+                    .position(|e| e.is_active)
+                    .unwrap_or(saved.len() - 1);
+                let mut active_id_to_select = None;
+                for (idx, entry) in saved.into_iter().enumerate() {
+                    let id = if idx == active_idx {
+                        self.open_tab_with_scroll(&entry.url, entry.scroll_x, entry.scroll_y)
+                    } else {
+                        self.open_unloaded_tab(
+                            &entry.url,
+                            &entry.title,
+                            entry.scroll_x,
+                            entry.scroll_y,
+                        )
+                    };
+                    if idx == active_idx {
+                        active_id_to_select = Some(id);
+                    }
                 }
-                let id = self.open_tab_with_scroll(&entry.url, entry.scroll_x, entry.scroll_y);
-                opened_any = true;
-                if entry.is_active {
-                    active_id_to_select = Some(id);
-                }
-            }
-            if opened_any {
                 if let Some(target_id) = active_id_to_select {
                     self.activate_tab(target_id);
                 }
@@ -1650,6 +1668,7 @@ impl BrowserWindow {
                     let (scroll_x, scroll_y) = t.scroll_position();
                     Some(SessionTab {
                         url,
+                        title: t.display_title(),
                         scroll_x,
                         scroll_y,
                         is_active: Some(t.id) == active_id,
@@ -1665,6 +1684,17 @@ impl BrowserWindow {
     }
 
     fn install_css() {
+        thread_local! {
+            static CSS_INSTALLED: Cell<bool> = const { Cell::new(false) };
+        }
+        let already_installed = CSS_INSTALLED.with(|flag| {
+            let was = flag.get();
+            flag.set(true);
+            was
+        });
+        if already_installed {
+            return;
+        }
         let provider = CssProvider::new();
         provider.load_from_string(BROWSER_CSS);
         if let Some(display) = gdk::Display::default() {
@@ -1896,6 +1926,7 @@ impl BrowserWindow {
                     b.persist_window_geometry();
                     b.persist_session();
                 }
+                b.cleanup_on_close();
                 glib::Propagation::Proceed
             });
         }
@@ -2148,6 +2179,41 @@ impl BrowserWindow {
             self.download_manager.subscribe_started(Rc::new(move || {
                 b.animate_download_start();
             }));
+        }
+
+        // Memory Saver background tab discarder: checks idle tabs every 30s.
+        {
+            let b = self.clone();
+            let win_weak = self.window.downgrade();
+            glib::timeout_add_local(std::time::Duration::from_secs(30), move || {
+                if win_weak.upgrade().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                b.discard_idle_tabs();
+                glib::ControlFlow::Continue
+            });
+        }
+    }
+
+    fn discard_idle_tabs(&self) {
+        let (enabled, level) = {
+            let s = self.app_settings.borrow();
+            (s.memory_saver, s.memory_saver_level)
+        };
+        if !enabled {
+            return;
+        }
+        let timeout = std::time::Duration::from_secs(memory_saver_timeout_secs(level));
+        let active_id = self.active_tab_id.get();
+        let now = Instant::now();
+        let mut tabs = self.tabs.borrow_mut();
+        for tab in tabs.iter_mut() {
+            if Some(tab.id) == active_id {
+                continue;
+            }
+            if tab.is_discardable() && now.duration_since(tab.last_active_at()) >= timeout {
+                tab.discard();
+            }
         }
     }
 
@@ -2530,6 +2596,25 @@ impl BrowserWindow {
         private_win.open_homepage();
     }
 
+    fn cleanup_on_close(&self) {
+        self.autocomplete.hide();
+        self.downloads_popover.unparent();
+        self.more_options_popover.unparent();
+        self.permission_prompt.unparent();
+        self.screenshot_overlay.cancel();
+        self.closed_tabs.borrow_mut().clear();
+
+        let tabs: Vec<BrowserTab> = self.tabs.borrow_mut().drain(..).collect();
+        for tab in tabs {
+            self.tab_strip.remove(&tab.tab_widget);
+            self.stack.remove(&tab.content_stack);
+            if self.is_private {
+                tab.terminate_web_process();
+            }
+        }
+        self.active_tab_id.set(None);
+    }
+
     fn clear_private_data(&self) {
         if let Some(session) = &self.ephemeral_session
             && let Some(dm) = session.website_data_manager()
@@ -2546,6 +2631,27 @@ impl BrowserWindow {
             );
         }
         self.download_manager.clear_downloads();
+    }
+
+    fn open_unloaded_tab(&self, uri: &str, title: &str, scroll_x: f64, scroll_y: f64) -> u64 {
+        let id = self.next_tab_id.get();
+        self.next_tab_id.set(id + 1);
+
+        let tab = BrowserTab::new_unloaded(
+            id,
+            uri,
+            title,
+            scroll_x,
+            scroll_y,
+            self.is_private,
+            self.make_tab_callbacks(),
+        );
+        let is_vertical = self.app_settings.borrow().tab_layout == TabLayoutMode::Vertical;
+        tab.set_layout_mode(is_vertical, is_vertical && self.tab_sidebar.is_compact());
+        self.tab_strip.append(&tab.tab_widget);
+        self.stack.add_named(&tab.content_stack, Some(&tab.stack_name));
+        self.tabs.borrow_mut().push(tab);
+        id
     }
 
     fn open_tab_with_scroll(&self, uri: &str, scroll_x: f64, scroll_y: f64) -> u64 {
@@ -2678,12 +2784,36 @@ impl BrowserWindow {
 
     fn activate_tab(&self, id: u64) {
         self.autocomplete.hide();
-        self.active_tab_id.set(Some(id));
-        let tabs = self.tabs.borrow();
-        for tab in tabs.iter() {
+        let prev_active_id = self.active_tab_id.replace(Some(id));
+        let needs_materialize = self
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| !t.is_loaded());
+
+        if needs_materialize {
+            let callbacks = self.make_tab_callbacks();
+            if let Some(tab) = self.tabs.borrow_mut().iter_mut().find(|t| t.id == id) {
+                tab.materialize_web_view(
+                    &self.webkit_settings,
+                    self.ephemeral_session.as_ref(),
+                    self.db.clone(),
+                    &self.download_manager,
+                    callbacks,
+                );
+            }
+        }
+
+        let mut tabs = self.tabs.borrow_mut();
+        for tab in tabs.iter_mut() {
+            if Some(tab.id) == prev_active_id && tab.id != id {
+                tab.mark_active();
+            }
             let is_active = tab.id == id;
             tab.set_active_style(is_active);
             if is_active {
+                tab.mark_active();
                 self.stack.set_visible_child_name(&tab.stack_name);
             }
         }
@@ -2774,7 +2904,9 @@ impl BrowserWindow {
         let window = self.window.clone().upcast::<gtk4::Window>();
         let overlay = self.screenshot_overlay.clone();
         self.with_active_tab(|t| {
-            overlay.open(&t.web_view, &window);
+            if let Some(wv) = t.web_view() {
+                overlay.open(wv, &window);
+            }
         });
     }
 

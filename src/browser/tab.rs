@@ -1,7 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
@@ -642,7 +641,10 @@ pub struct BrowserTab {
     pub id: u64,
     pub stack_name: String,
     pub content_stack: Stack,
-    pub web_view: WebView,
+    web_view: Option<WebView>,
+    unloaded_url: Option<String>,
+    unloaded_title: Option<String>,
+    last_active_at: Instant,
     pub tab_widget: GtkBox,
     select_content: GtkBox,
     icon_image: Image,
@@ -669,15 +671,9 @@ impl BrowserTab {
         is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
-        let mut builder = WebView::builder()
-            .settings(webkit_settings)
-            .hexpand(true)
-            .vexpand(true);
-        if let Some(session) = network_session {
-            builder = builder.network_session(session);
-        }
-        let web_view = builder.build();
-        let tab = Self::with_web_view(id, web_view, db, download_manager, is_private, callbacks);
+        let mut tab = Self::build_shell(id, is_private, &callbacks);
+        let web_view = Self::build_web_view(webkit_settings, network_session);
+        tab.attach_web_view(web_view, db, download_manager, callbacks);
         tab.load_uri(initial_uri);
         tab
     }
@@ -692,45 +688,67 @@ impl BrowserTab {
     ) -> Self {
         web_view.set_hexpand(true);
         web_view.set_vexpand(true);
-        Self::with_web_view(id, web_view, db, download_manager, is_private, callbacks)
+        let mut tab = Self::build_shell(id, is_private, &callbacks);
+        tab.attach_web_view(web_view, db, download_manager, callbacks);
+        tab
     }
 
-    fn with_web_view(
+    /// Creates a lightweight tab shell with no `WebView` or `WebProcess` yet.
+    /// Used for lazy session restore; materialized on first activation.
+    pub fn new_unloaded(
         id: u64,
-        web_view: WebView,
-        db: Database,
-        download_manager: &DownloadManager,
+        url: &str,
+        title: &str,
+        scroll_x: f64,
+        scroll_y: f64,
         is_private: bool,
         callbacks: TabCallbacks,
     ) -> Self {
+        let mut tab = Self::build_shell(id, is_private, &callbacks);
+        let display_title = if !title.trim().is_empty() {
+            title.to_string()
+        } else {
+            url.to_string()
+        };
+        tab.title_label.set_text(&display_title);
+        tab.tab_widget.set_tooltip_text(Some(&display_title));
+        tab.tab_widget.add_css_class("sleeping-tab");
+        if !is_private && let Some(cached) = favicon::cached_favicon(url) {
+            tab.icon_image.set_paintable(Some(&cached));
+        }
+        tab.unloaded_url = Some(url.to_string());
+        tab.unloaded_title = Some(display_title);
+        if scroll_x > 0.0 || scroll_y > 0.0 {
+            tab.set_pending_scroll(scroll_x, scroll_y);
+        }
+        tab
+    }
+
+    fn build_web_view(
+        webkit_settings: &WebKitSettings,
+        network_session: Option<&webkit6::NetworkSession>,
+    ) -> WebView {
+        let mut builder = WebView::builder()
+            .settings(webkit_settings)
+            .hexpand(true)
+            .vexpand(true);
+        if let Some(session) = network_session {
+            builder = builder.network_session(session);
+        }
+        builder.build()
+    }
+
+    fn build_shell(id: u64, is_private: bool, callbacks: &TabCallbacks) -> Self {
         let stack_name = format!("tab-{id}");
         let content_stack = Stack::new();
         content_stack.set_hexpand(true);
         content_stack.set_vexpand(true);
-        content_stack.add_named(&web_view, Some("web"));
-        content_stack.set_visible_child_name("web");
 
         let find_state = Rc::new(Cell::new(FindState::default()));
         let find_query = Rc::new(RefCell::new(String::new()));
         let scroll_x = Rc::new(Cell::new(0.0_f64));
         let scroll_y = Rc::new(Cell::new(0.0_f64));
         let pending_scroll: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
-
-        if let Some(ucm) = web_view.user_content_manager() {
-            let sx = scroll_x.clone();
-            let sy = scroll_y.clone();
-            ucm.connect_script_message_received(Some("broskiScroll"), move |_, val| {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val.to_str()) {
-                    if let Some(x) = parsed.get("x").and_then(|v| v.as_f64()) {
-                        sx.set(x.max(0.0));
-                    }
-                    if let Some(y) = parsed.get("y").and_then(|v| v.as_f64()) {
-                        sy.set(y.max(0.0));
-                    }
-                }
-            });
-            ucm.register_script_message_handler("broskiScroll", None);
-        }
 
         // Tab header widget: [ Select Button (Icon + Label) | Close Button | Separator ]
         let tab_widget = GtkBox::new(Orientation::Horizontal, 4);
@@ -795,6 +813,67 @@ impl BrowserTab {
         close_btn.connect_clicked(move |_| {
             on_close(id);
         });
+
+        Self {
+            id,
+            stack_name,
+            content_stack,
+            web_view: None,
+            unloaded_url: None,
+            unloaded_title: None,
+            last_active_at: Instant::now(),
+            tab_widget,
+            select_content,
+            icon_image,
+            title_label,
+            close_btn,
+            is_private,
+            find_state,
+            find_query,
+            scroll_x,
+            scroll_y,
+            pending_scroll,
+            on_state_changed: callbacks.on_state_changed.clone(),
+            on_find_state_changed: callbacks.on_find_state_changed.clone(),
+        }
+    }
+
+    fn attach_web_view(
+        &mut self,
+        web_view: WebView,
+        db: Database,
+        download_manager: &DownloadManager,
+        callbacks: TabCallbacks,
+    ) {
+        let id = self.id;
+        let is_private = self.is_private;
+        let content_stack = self.content_stack.clone();
+        let tab_widget = self.tab_widget.clone();
+        let icon_image = self.icon_image.clone();
+        let title_label = self.title_label.clone();
+        let find_state = self.find_state.clone();
+        let scroll_x = self.scroll_x.clone();
+        let scroll_y = self.scroll_y.clone();
+        let pending_scroll = self.pending_scroll.clone();
+
+        content_stack.add_named(&web_view, Some("web"));
+        content_stack.set_visible_child_name("web");
+
+        if let Some(ucm) = web_view.user_content_manager() {
+            let sx = scroll_x.clone();
+            let sy = scroll_y.clone();
+            ucm.connect_script_message_received(Some("broskiScroll"), move |_, val| {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val.to_str()) {
+                    if let Some(x) = parsed.get("x").and_then(|v| v.as_f64()) {
+                        sx.set(x.max(0.0));
+                    }
+                    if let Some(y) = parsed.get("y").and_then(|v| v.as_f64()) {
+                        sy.set(y.max(0.0));
+                    }
+                }
+            });
+            ucm.register_script_message_handler("broskiScroll", None);
+        }
 
         let last_visit_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
         let last_recorded_uri: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
@@ -1188,48 +1267,114 @@ impl BrowserTab {
             icon_image.set_paintable(Some(&texture));
         }
 
-        Self {
-            id,
-            stack_name,
-            content_stack,
-            web_view,
-            tab_widget,
-            select_content,
-            icon_image,
-            title_label,
-            close_btn,
-            is_private,
-            find_state,
-            find_query,
-            scroll_x,
-            scroll_y,
-            pending_scroll,
-            on_state_changed: callbacks.on_state_changed,
-            on_find_state_changed: callbacks.on_find_state_changed,
+        self.web_view = Some(web_view);
+        self.tab_widget.remove_css_class("sleeping-tab");
+        self.last_active_at = Instant::now();
+    }
+
+    pub fn web_view(&self) -> Option<&WebView> {
+        self.web_view.as_ref()
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.web_view.is_some()
+    }
+
+    pub fn last_active_at(&self) -> Instant {
+        self.last_active_at
+    }
+
+    pub fn mark_active(&mut self) {
+        self.last_active_at = Instant::now();
+    }
+
+    pub fn is_discardable(&self) -> bool {
+        let Some(wv) = self.web_view.as_ref() else {
+            return false;
+        };
+        if wv.is_loading() || wv.is_playing_audio() {
+            return false;
+        }
+        let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+        !uri.is_empty() && !uri.starts_with("broski://")
+    }
+
+    /// Discards the backing `WebView` and terminates its WebProcess to free RAM,
+    /// preserving URL, title, and scroll position for reload on re-activation.
+    pub fn discard(&mut self) -> bool {
+        if !self.is_discardable() {
+            return false;
+        }
+        let url = self.current_uri().unwrap_or_default();
+        let title = self.display_title();
+        let (sx, sy) = self.scroll_position();
+
+        if let Some(wv) = self.web_view.take() {
+            self.content_stack.remove(&wv);
+            wv.terminate_web_process();
+        }
+        self.unloaded_url = Some(url);
+        self.unloaded_title = Some(title);
+        if sx > 0.0 || sy > 0.0 {
+            self.set_pending_scroll(sx, sy);
+        }
+        self.tab_widget.add_css_class("sleeping-tab");
+        true
+    }
+
+    /// Materializes the `WebView` for an unloaded or discarded tab and loads its saved URL.
+    pub fn materialize_web_view(
+        &mut self,
+        webkit_settings: &WebKitSettings,
+        network_session: Option<&webkit6::NetworkSession>,
+        db: Database,
+        download_manager: &DownloadManager,
+        callbacks: TabCallbacks,
+    ) {
+        if self.web_view.is_some() {
+            return;
+        }
+        let url = self.unloaded_url.take();
+        let web_view = Self::build_web_view(webkit_settings, network_session);
+        self.attach_web_view(web_view, db, download_manager, callbacks);
+        if let Some(target_url) = url {
+            self.unloaded_title = None;
+            self.load_uri(&target_url);
+        }
+    }
+
+    pub fn terminate_web_process(&self) {
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.terminate_web_process();
         }
     }
 
     pub fn load_uri(&self, uri: &str) {
+        let Some(wv) = self.web_view.as_ref() else {
+            return;
+        };
         self.content_stack.set_visible_child_name("web");
         self.sync_web_header();
-        self.web_view.load_uri(uri);
+        wv.load_uri(uri);
         (self.on_state_changed)(self.id);
     }
 
     fn sync_web_header(&self) {
-        let title = self
-            .web_view
+        let Some(wv) = self.web_view.as_ref() else {
+            return;
+        };
+        let title = wv
             .title()
             .map(|s| s.to_string())
             .filter(|s| !s.is_empty())
-            .or_else(|| self.web_view.uri().map(|u| u.to_string()))
+            .or_else(|| wv.uri().map(|u| u.to_string()))
             .unwrap_or_else(|| "New Tab".to_string());
         self.title_label.set_text(&title);
         self.tab_widget.set_tooltip_text(Some(&title));
-        if let Some(texture) = self.web_view.favicon() {
+        if let Some(texture) = wv.favicon() {
             self.icon_image.set_paintable(Some(&texture));
         } else if !self.is_private
-            && let Some(uri) = self.web_view.uri()
+            && let Some(uri) = wv.uri()
             && let Some(cached) = favicon::cached_favicon(uri.as_str())
         {
             self.icon_image.set_paintable(Some(&cached));
@@ -1239,73 +1384,102 @@ impl BrowserTab {
     }
 
     pub fn current_uri(&self) -> Option<String> {
-        self.web_view.uri().map(|u| u.to_string())
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.uri().map(|u| u.to_string())
+        } else {
+            self.unloaded_url.clone()
+        }
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.web_view.can_go_back()
+        self.web_view.as_ref().is_some_and(|wv| wv.can_go_back())
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.web_view.can_go_forward()
+        self.web_view.as_ref().is_some_and(|wv| wv.can_go_forward())
     }
 
     pub fn go_back(&self) {
-        self.web_view.go_back();
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.go_back();
+        }
     }
 
     pub fn go_forward(&self) {
-        self.web_view.go_forward();
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.go_forward();
+        }
     }
 
     pub fn reload(&self) {
-        self.web_view.reload();
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.reload();
+        }
     }
 
     pub fn stop_loading(&self) {
-        self.web_view.stop_loading();
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.stop_loading();
+        }
     }
 
     pub fn is_loading(&self) -> bool {
-        self.web_view.is_loading()
+        self.web_view.as_ref().is_some_and(|wv| wv.is_loading())
     }
 
     pub fn estimated_load_progress(&self) -> f64 {
-        self.web_view.estimated_load_progress()
+        self.web_view
+            .as_ref()
+            .map_or(0.0, |wv| wv.estimated_load_progress())
     }
 
     pub fn zoom_level(&self) -> f64 {
-        self.web_view.zoom_level()
+        self.web_view
+            .as_ref()
+            .map_or(DEFAULT_ZOOM_LEVEL, |wv| wv.zoom_level())
     }
 
     pub fn zoom_in(&self) {
-        self.web_view
-            .set_zoom_level(next_zoom_in(self.web_view.zoom_level()));
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.set_zoom_level(next_zoom_in(wv.zoom_level()));
+        }
     }
 
     pub fn zoom_out(&self) {
-        self.web_view
-            .set_zoom_level(next_zoom_out(self.web_view.zoom_level()));
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.set_zoom_level(next_zoom_out(wv.zoom_level()));
+        }
     }
 
     pub fn reset_zoom(&self) {
-        self.web_view.set_zoom_level(DEFAULT_ZOOM_LEVEL);
+        if let Some(wv) = self.web_view.as_ref() {
+            wv.set_zoom_level(DEFAULT_ZOOM_LEVEL);
+        }
     }
 
     pub fn security_status(&self) -> PageSecurity {
-        let uri = self.web_view.uri();
-        let tls_flags = self.web_view.tls_info().map(|(_cert, flags)| flags);
-        classify_page_security(uri.as_deref(), false, tls_flags)
+        if let Some(wv) = self.web_view.as_ref() {
+            let uri = wv.uri();
+            let tls_flags = wv.tls_info().map(|(_cert, flags)| flags);
+            classify_page_security(uri.as_deref(), false, tls_flags)
+        } else {
+            classify_page_security(self.unloaded_url.as_deref(), false, None)
+        }
     }
 
     pub fn open_inspector(&self) {
-        if let Some(inspector) = self.web_view.inspector() {
+        if let Some(wv) = self.web_view.as_ref()
+            && let Some(inspector) = wv.inspector()
+        {
             inspector.show();
         }
     }
 
     pub fn print(&self, parent: &impl IsA<gtk4::Window>) {
-        let op = PrintOperation::new(&self.web_view);
+        let Some(wv) = self.web_view.as_ref() else {
+            return;
+        };
+        let op = PrintOperation::new(wv);
         op.connect_failed(|_, err| {
             eprintln!("Print failed: {err}");
         });
@@ -1313,6 +1487,9 @@ impl BrowserTab {
     }
 
     pub fn find_text(&self, query: &str) {
+        let Some(wv) = self.web_view.as_ref() else {
+            return;
+        };
         *self.find_query.borrow_mut() = query.to_string();
         if query.is_empty() {
             self.clear_find_highlights();
@@ -1328,7 +1505,7 @@ impl BrowserTab {
                 "{FIND_HIGHLIGHT_SCRIPT}\nwindow.__broskiFind.search({encoded_query});"
             );
             self.eval_find_script(&script);
-        } else if let Some(fc) = self.web_view.find_controller() {
+        } else if let Some(fc) = wv.find_controller() {
             let options = (FindOptions::CASE_INSENSITIVE | FindOptions::WRAP_AROUND).bits();
             fc.search(query, options, MAX_FIND_MATCHES);
         }
@@ -1343,6 +1520,9 @@ impl BrowserTab {
     }
 
     fn find_step(&self, delta: i32) {
+        let Some(wv) = self.web_view.as_ref() else {
+            return;
+        };
         let query = self.find_query.borrow().clone();
         if query.is_empty() {
             return;
@@ -1368,7 +1548,7 @@ impl BrowserTab {
             };
             self.find_state.set(st);
             (self.on_find_state_changed)(self.id, st);
-            if let Some(fc) = self.web_view.find_controller() {
+            if let Some(fc) = wv.find_controller() {
                 if delta >= 0 {
                     fc.search_next();
                 } else {
@@ -1386,31 +1566,37 @@ impl BrowserTab {
     fn clear_find_highlights(&self) {
         let st = FindState::default();
         self.find_state.set(st);
-        if self.js_find_enabled() {
-            self.web_view.evaluate_javascript(
-                "window.__broskiFind && window.__broskiFind.clear();",
-                None,
-                None,
-                gio::Cancellable::NONE,
-                |_| {},
-            );
-        }
-        if let Some(fc) = self.web_view.find_controller() {
-            fc.search_finish();
+        if let Some(wv) = self.web_view.as_ref() {
+            if self.js_find_enabled() {
+                wv.evaluate_javascript(
+                    "window.__broskiFind && window.__broskiFind.clear();",
+                    None,
+                    None,
+                    gio::Cancellable::NONE,
+                    |_| {},
+                );
+            }
+            if let Some(fc) = wv.find_controller() {
+                fc.search_finish();
+            }
         }
         (self.on_find_state_changed)(self.id, st);
     }
 
     fn js_find_enabled(&self) -> bool {
-        webkit6::prelude::WebViewExt::settings(&self.web_view)
-            .is_some_and(|s| s.enables_javascript())
+        self.web_view.as_ref().is_some_and(|wv| {
+            webkit6::prelude::WebViewExt::settings(wv).is_some_and(|s| s.enables_javascript())
+        })
     }
 
     fn eval_find_script(&self, script: &str) {
+        let Some(wv) = self.web_view.as_ref() else {
+            return;
+        };
         let find_state = self.find_state.clone();
         let on_find_state_changed = self.on_find_state_changed.clone();
         let id = self.id;
-        self.web_view.evaluate_javascript(
+        wv.evaluate_javascript(
             script,
             None,
             None,

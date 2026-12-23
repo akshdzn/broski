@@ -6,13 +6,13 @@ Designed to be invisible and smooth.
 ## Todo
 
 - [x] resolve logins (fix popups)
+- [x] memory saver
 - [ ] Set as default browser
 - [ ] adblock
 - [ ] nightly builds
 - [ ] in app updater
 - [ ] custom start screen
 - [ ] profiles
-- [ ] memory saver
 - [ ] folders
 - [ ] pinned tabs
 

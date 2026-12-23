@@ -52,6 +52,16 @@ fn main() -> glib::ExitCode {
             }
         }
 
+        // Encourage WebKit WebProcesses to prune caches and run GC earlier instead of
+        // growing unboundedly. Must be configured before creating WebViews.
+        let mut mem_pressure = webkit6::MemoryPressureSettings::new();
+        mem_pressure.set_memory_limit(2048);
+        mem_pressure.set_conservative_threshold(0.4);
+        mem_pressure.set_strict_threshold(0.65);
+        mem_pressure.set_kill_threshold(0.95);
+        mem_pressure.set_poll_interval(15.0);
+        webkit6::NetworkSession::set_memory_pressure_settings(&mut mem_pressure);
+
         gtk4::Window::set_default_icon_name(APP_ID);
         if let Some(display) = gtk4::gdk::Display::default() {
             let icon_theme = gtk4::IconTheme::for_display(&display);

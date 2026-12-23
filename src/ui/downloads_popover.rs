@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -34,6 +34,7 @@ pub struct DownloadsPopover {
     list_box: GtkBox,
     download_manager: DownloadManager,
     pulse_bars: Rc<RefCell<Vec<ProgressBar>>>,
+    pulse_timer_active: Rc<Cell<bool>>,
     rendered_order: Rc<RefCell<Vec<i64>>>,
     rendered_cards: Rc<RefCell<HashMap<i64, RenderedCard>>>,
     on_show_all: Rc<dyn Fn()>,
@@ -76,6 +77,7 @@ impl DownloadsPopover {
         let animator = PopoverAnimator::new(&popover);
 
         let pulse_bars: Rc<RefCell<Vec<ProgressBar>>> = Rc::new(RefCell::new(Vec::new()));
+        let pulse_timer_active = Rc::new(Cell::new(false));
         let rendered_order: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
         let rendered_cards: Rc<RefCell<HashMap<i64, RenderedCard>>> =
             Rc::new(RefCell::new(HashMap::new()));
@@ -89,26 +91,13 @@ impl DownloadsPopover {
             });
         }
 
-        // Ping-pong timer for indeterminate progress bars while popover is visible.
-        {
-            let popover = popover.clone();
-            let pulse_bars = pulse_bars.clone();
-            glib::timeout_add_local(Duration::from_millis(80), move || {
-                if popover.is_visible() {
-                    for bar in pulse_bars.borrow().iter() {
-                        bar.pulse();
-                    }
-                }
-                glib::ControlFlow::Continue
-            });
-        }
-
         let instance = Self {
             popover,
             animator,
             list_box,
             download_manager: download_manager.clone(),
             pulse_bars,
+            pulse_timer_active,
             rendered_order,
             rendered_cards,
             on_show_all,
@@ -137,6 +126,31 @@ impl DownloadsPopover {
         self.popover.set_position(position);
         self.rebuild();
         self.animator.popup();
+        self.ensure_pulse_timer();
+    }
+
+    fn ensure_pulse_timer(&self) {
+        if self.pulse_timer_active.get() || self.pulse_bars.borrow().is_empty() {
+            return;
+        }
+        self.pulse_timer_active.set(true);
+        let popover_weak = self.popover.downgrade();
+        let pulse_bars = self.pulse_bars.clone();
+        let active = self.pulse_timer_active.clone();
+        glib::timeout_add_local(Duration::from_millis(80), move || {
+            let Some(pop) = popover_weak.upgrade() else {
+                active.set(false);
+                return glib::ControlFlow::Break;
+            };
+            if !pop.is_visible() || pulse_bars.borrow().is_empty() {
+                active.set(false);
+                return glib::ControlFlow::Break;
+            }
+            for bar in pulse_bars.borrow().iter() {
+                bar.pulse();
+            }
+            glib::ControlFlow::Continue
+        });
     }
 
     pub fn unparent(&self) {
@@ -202,6 +216,9 @@ impl DownloadsPopover {
             self.rendered_order.borrow_mut().push(entry.id);
             self.rendered_cards.borrow_mut().insert(entry.id, rendered);
             self.list_box.append(&card);
+        }
+        if self.popover.is_visible() {
+            self.ensure_pulse_timer();
         }
     }
 

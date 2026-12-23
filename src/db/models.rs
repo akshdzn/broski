@@ -63,6 +63,24 @@ impl TabLayoutMode {
     }
 }
 
+pub const MEMORY_SAVER_LEVELS: &[(u8, &str, u64)] = &[
+    (0, "Gentle (60m)", 60 * 60),
+    (1, "Balanced (30m)", 30 * 60),
+    (2, "Moderate (15m)", 15 * 60),
+    (3, "Aggressive (5m)", 5 * 60),
+    (4, "Ultra (1m)", 60),
+];
+
+pub fn memory_saver_label(level: u8) -> &'static str {
+    let idx = (level as usize).min(MEMORY_SAVER_LEVELS.len() - 1);
+    MEMORY_SAVER_LEVELS[idx].1
+}
+
+pub fn memory_saver_timeout_secs(level: u8) -> u64 {
+    let idx = (level as usize).min(MEMORY_SAVER_LEVELS.len() - 1);
+    MEMORY_SAVER_LEVELS[idx].2
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppSettings {
     pub homepage: String,
@@ -73,6 +91,8 @@ pub struct AppSettings {
     pub enable_developer_extras: bool,
     pub enable_search_suggestions: bool,
     pub session_restore: bool,
+    pub memory_saver: bool,
+    pub memory_saver_level: u8,
     pub window_width: i32,
     pub window_height: i32,
     pub window_maximized: bool,
@@ -89,6 +109,8 @@ impl Default for AppSettings {
             enable_developer_extras: false,
             enable_search_suggestions: true,
             session_restore: false,
+            memory_saver: false,
+            memory_saver_level: 1,
             window_width: 1200,
             window_height: 800,
             window_maximized: false,
@@ -99,6 +121,7 @@ impl Default for AppSettings {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionTab {
     pub url: String,
+    pub title: String,
     pub scroll_x: f64,
     pub scroll_y: f64,
     pub is_active: bool,

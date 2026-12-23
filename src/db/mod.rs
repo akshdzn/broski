@@ -32,7 +32,9 @@ impl Database {
 
     pub fn open_path(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;",
+        )?;
         let db = Self {
             conn: Rc::new(RefCell::new(conn)),
         };
@@ -85,6 +87,7 @@ impl Database {
             CREATE TABLE IF NOT EXISTS session_tabs (
                 id        INTEGER PRIMARY KEY AUTOINCREMENT,
                 url       TEXT NOT NULL,
+                title     TEXT NOT NULL DEFAULT '',
                 scroll_x  REAL NOT NULL DEFAULT 0.0,
                 scroll_y  REAL NOT NULL DEFAULT 0.0,
                 is_active INTEGER NOT NULL DEFAULT 0,
@@ -108,7 +111,13 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_bookmarks_created_at
                 ON bookmarks(created_at DESC, id DESC);
             ",
-        )
+        )?;
+        // Safe idempotent migration for existing databases created before `title` was added.
+        let _ = conn.execute(
+            "ALTER TABLE session_tabs ADD COLUMN title TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        Ok(())
     }
 
     fn now_unix_secs() -> i64 {
@@ -277,6 +286,12 @@ impl Database {
                     settings.enable_search_suggestions = value == "true"
                 }
                 "session_restore" => settings.session_restore = value == "true",
+                "memory_saver" => settings.memory_saver = value == "true",
+                "memory_saver_level" => {
+                    if let Ok(lvl) = value.parse::<u8>() {
+                        settings.memory_saver_level = lvl.min(4);
+                    }
+                }
                 "window_width" => {
                     if let Ok(w) = value.parse::<i32>()
                         && w >= 320
@@ -303,6 +318,7 @@ impl Database {
         let tx = conn.transaction()?;
         let width_str = settings.window_width.to_string();
         let height_str = settings.window_height.to_string();
+        let mem_level_str = settings.memory_saver_level.min(4).to_string();
         let pairs = [
             ("homepage", settings.homepage.as_str()),
             ("search_engine", settings.search_engine.as_str()),
@@ -340,6 +356,15 @@ impl Database {
                     "false"
                 },
             ),
+            (
+                "memory_saver",
+                if settings.memory_saver {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            ("memory_saver_level", mem_level_str.as_str()),
             ("window_width", width_str.as_str()),
             ("window_height", height_str.as_str()),
             (
@@ -495,10 +520,11 @@ impl Database {
         tx.execute("DELETE FROM session_tabs", [])?;
         for (pos, tab) in tabs.iter().enumerate() {
             tx.execute(
-                "INSERT INTO session_tabs (url, scroll_x, scroll_y, is_active, position)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO session_tabs (url, title, scroll_x, scroll_y, is_active, position)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     tab.url,
+                    tab.title,
                     tab.scroll_x,
                     tab.scroll_y,
                     i32::from(tab.is_active),
@@ -513,16 +539,17 @@ impl Database {
     pub fn load_session_tabs(&self) -> rusqlite::Result<Vec<SessionTab>> {
         let conn = self.conn.borrow();
         let mut stmt = conn.prepare(
-            "SELECT url, scroll_x, scroll_y, is_active
+            "SELECT url, title, scroll_x, scroll_y, is_active
              FROM session_tabs
              ORDER BY position ASC, id ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(SessionTab {
                 url: row.get(0)?,
-                scroll_x: row.get(1)?,
-                scroll_y: row.get(2)?,
-                is_active: row.get::<_, i32>(3)? != 0,
+                title: row.get(1)?,
+                scroll_x: row.get(2)?,
+                scroll_y: row.get(3)?,
+                is_active: row.get::<_, i32>(4)? != 0,
             })
         })?;
         rows.collect()
@@ -758,6 +785,8 @@ mod tests {
             enable_developer_extras: true,
             enable_search_suggestions: false,
             session_restore: true,
+            memory_saver: true,
+            memory_saver_level: 3,
             window_width: 1440,
             window_height: 900,
             window_maximized: true,
@@ -895,12 +924,14 @@ mod tests {
         let tabs = vec![
             SessionTab {
                 url: "https://example.com".to_string(),
+                title: "Example".to_string(),
                 scroll_x: 0.0,
                 scroll_y: 420.5,
                 is_active: false,
             },
             SessionTab {
                 url: "https://rust-lang.org".to_string(),
+                title: "Rust".to_string(),
                 scroll_x: 12.0,
                 scroll_y: 980.0,
                 is_active: true,
@@ -913,6 +944,7 @@ mod tests {
         // Overwriting replaces previous rows
         let replacement = vec![SessionTab {
             url: "https://duckduckgo.com".to_string(),
+            title: "DuckDuckGo".to_string(),
             scroll_x: 0.0,
             scroll_y: 0.0,
             is_active: true,

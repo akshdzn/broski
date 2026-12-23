@@ -7,8 +7,8 @@ use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DropDown, GestureClick, Grid, Image, Label, ListItem, ListView,
     NoSelection, Orientation, Overflow, Overlay, PolicyType, Popover, ProgressBar, Revealer,
-    RevealerTransitionType, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack, Switch,
-    Window, gdk, gio, glib, pango,
+    RevealerTransitionType, Scale, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack,
+    Switch, Window, gdk, gio, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
@@ -19,7 +19,8 @@ use crate::browser::favicon;
 use crate::browser::site_data;
 use crate::db::Database;
 use crate::db::models::{
-    AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, TabLayoutMode, ThemeMode,
+    AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, MEMORY_SAVER_LEVELS, TabLayoutMode,
+    ThemeMode, memory_saver_label,
 };
 use crate::ui::clear_data_dialog;
 use crate::ui::popover_anim::PopoverAnimator;
@@ -711,25 +712,45 @@ impl LibrarySidebar {
         root.append(&scrolled);
 
         let pulse_bars: Rc<RefCell<Vec<ProgressBar>>> = Rc::new(RefCell::new(Vec::new()));
+        let pulse_timer_active = Rc::new(Cell::new(false));
         let rendered_order: Rc<RefCell<Vec<i64>>> = Rc::new(RefCell::new(Vec::new()));
         let rendered_cards: Rc<RefCell<HashMap<i64, RenderedDownloadCard>>> =
             Rc::new(RefCell::new(HashMap::new()));
         let toast_gen = Rc::new(RefCell::new(0u64));
 
-        // Pulse indeterminate progress bars while the downloads view is mapped.
-        {
+        // On-demand timer: only runs while downloads view is mapped and has indeterminate bars.
+        let ensure_pulse_timer: Rc<dyn Fn()> = {
             let root_weak = root.downgrade();
             let pulse_bars = pulse_bars.clone();
-            glib::timeout_add_local(Duration::from_millis(80), move || {
-                let Some(root_w) = root_weak.upgrade() else {
-                    return glib::ControlFlow::Break;
-                };
-                if root_w.is_mapped() {
+            let pulse_timer_active = pulse_timer_active.clone();
+            Rc::new(move || {
+                if pulse_timer_active.get() || pulse_bars.borrow().is_empty() {
+                    return;
+                }
+                pulse_timer_active.set(true);
+                let root_weak = root_weak.clone();
+                let pulse_bars = pulse_bars.clone();
+                let active = pulse_timer_active.clone();
+                glib::timeout_add_local(Duration::from_millis(80), move || {
+                    let Some(root_w) = root_weak.upgrade() else {
+                        active.set(false);
+                        return glib::ControlFlow::Break;
+                    };
+                    if !root_w.is_mapped() || pulse_bars.borrow().is_empty() {
+                        active.set(false);
+                        return glib::ControlFlow::Break;
+                    }
                     for bar in pulse_bars.borrow().iter() {
                         bar.pulse();
                     }
-                }
-                glib::ControlFlow::Continue
+                    glib::ControlFlow::Continue
+                });
+            })
+        };
+        {
+            let ensure_pulse_timer = ensure_pulse_timer.clone();
+            root.connect_map(move |_| {
+                ensure_pulse_timer();
             });
         }
 
@@ -787,6 +808,8 @@ impl LibrarySidebar {
             let dm = download_manager.clone();
             let format_subtitle = format_subtitle.clone();
             let show_toast = show_toast.clone();
+            let ensure_pulse_timer = ensure_pulse_timer.clone();
+            let root_weak = root.downgrade();
             Rc::new(move |entries: &[DownloadEntry]| {
                 while let Some(child) = list_box.first_child() {
                     list_box.remove(&child);
@@ -900,6 +923,9 @@ impl LibrarySidebar {
                         },
                     );
                     list_box.append(&card);
+                }
+                if root_weak.upgrade().is_some_and(|r| r.is_mapped()) {
+                    ensure_pulse_timer();
                 }
             })
         };
@@ -1568,6 +1594,13 @@ impl LibrarySidebar {
         session_switch.set_active(snapshot.session_restore);
         session_switch.set_halign(Align::End);
 
+        let memory_saver_label_w = Label::new(Some("Memory Saver"));
+        memory_saver_label_w.set_halign(Align::Start);
+        memory_saver_label_w.set_hexpand(true);
+        let memory_saver_switch = Switch::new();
+        memory_saver_switch.set_active(snapshot.memory_saver);
+        memory_saver_switch.set_halign(Align::End);
+
         grid.attach(&js_label, 0, 0, 1, 1);
         grid.attach(&js_switch, 1, 0, 1, 1);
         grid.attach(&dev_label, 0, 1, 1, 1);
@@ -1576,6 +1609,54 @@ impl LibrarySidebar {
         grid.attach(&suggestions_switch, 1, 2, 1, 1);
         grid.attach(&session_label, 0, 3, 1, 1);
         grid.attach(&session_switch, 1, 3, 1, 1);
+        grid.attach(&memory_saver_label_w, 0, 4, 1, 1);
+        grid.attach(&memory_saver_switch, 1, 4, 1, 1);
+
+        let memory_saver_box = GtkBox::new(Orientation::Vertical, 4);
+        memory_saver_box.set_margin_top(2);
+
+        let slider_header = GtkBox::new(Orientation::Horizontal, 8);
+        let aggression_title = Label::new(Some("Aggression"));
+        aggression_title.set_halign(Align::Start);
+        aggression_title.set_hexpand(true);
+        aggression_title.add_css_class("dim-label");
+
+        let aggression_value = Label::new(Some(memory_saver_label(snapshot.memory_saver_level)));
+        aggression_value.set_halign(Align::End);
+        aggression_value.add_css_class("dim-label");
+
+        slider_header.append(&aggression_title);
+        slider_header.append(&aggression_value);
+
+        let memory_saver_scale = Scale::with_range(
+            Orientation::Horizontal,
+            0.0,
+            (MEMORY_SAVER_LEVELS.len() - 1) as f64,
+            1.0,
+        );
+        memory_saver_scale.set_digits(0);
+        memory_saver_scale.set_round_digits(0);
+        memory_saver_scale.set_draw_value(false);
+        memory_saver_scale.set_hexpand(true);
+        memory_saver_scale.set_value(snapshot.memory_saver_level.min(4) as f64);
+        for &(step, _, _) in MEMORY_SAVER_LEVELS {
+            memory_saver_scale.add_mark(step as f64, gtk4::PositionType::Bottom, None);
+        }
+
+        let memory_saver_hint = Label::new(Some("Sleeps idle background tabs to free RAM"));
+        memory_saver_hint.set_halign(Align::Start);
+        memory_saver_hint.set_wrap(true);
+        memory_saver_hint.add_css_class("dim-label");
+
+        memory_saver_box.append(&slider_header);
+        memory_saver_box.append(&memory_saver_scale);
+        memory_saver_box.append(&memory_saver_hint);
+
+        let memory_saver_revealer = Revealer::new();
+        memory_saver_revealer.set_transition_type(RevealerTransitionType::SlideDown);
+        memory_saver_revealer.set_transition_duration(180);
+        memory_saver_revealer.set_reveal_child(snapshot.memory_saver);
+        memory_saver_revealer.set_child(Some(&memory_saver_box));
 
         inner.append(&home_label);
         inner.append(&home_dropdown);
@@ -1586,6 +1667,7 @@ impl LibrarySidebar {
         inner.append(&layout_label);
         inner.append(&layout_dropdown);
         inner.append(&grid);
+        inner.append(&memory_saver_revealer);
 
         let apply_and_save: Rc<dyn Fn()> = {
             let home_dropdown = home_dropdown.clone();
@@ -1596,6 +1678,10 @@ impl LibrarySidebar {
             let dev_switch = dev_switch.clone();
             let suggestions_switch = suggestions_switch.clone();
             let session_switch = session_switch.clone();
+            let memory_saver_switch = memory_saver_switch.clone();
+            let memory_saver_scale = memory_saver_scale.clone();
+            let aggression_value = aggression_value.clone();
+            let memory_saver_revealer = memory_saver_revealer.clone();
             Rc::new(move || {
                 let h_idx = home_dropdown.selected() as usize;
                 let s_idx = search_dropdown.selected() as usize;
@@ -1603,6 +1689,15 @@ impl LibrarySidebar {
                 let l_idx = layout_dropdown.selected() as usize;
                 let theme = THEME_OPTIONS.get(t_idx).unwrap_or(&THEME_OPTIONS[0]).1;
                 let tab_layout = LAYOUT_OPTIONS.get(l_idx).unwrap_or(&LAYOUT_OPTIONS[0]).1;
+                let memory_saver = memory_saver_switch.is_active();
+                let memory_saver_level = memory_saver_scale
+                    .value()
+                    .round()
+                    .clamp(0.0, (MEMORY_SAVER_LEVELS.len() - 1) as f64)
+                    as u8;
+                aggression_value.set_text(memory_saver_label(memory_saver_level));
+                memory_saver_revealer.set_reveal_child(memory_saver);
+
                 let prev = current_settings.borrow().clone();
                 let prev_layout = prev.tab_layout;
                 let updated = AppSettings {
@@ -1622,6 +1717,8 @@ impl LibrarySidebar {
                     enable_developer_extras: dev_switch.is_active(),
                     enable_search_suggestions: suggestions_switch.is_active(),
                     session_restore: session_switch.is_active(),
+                    memory_saver,
+                    memory_saver_level,
                     ..prev
                 };
 
@@ -1632,6 +1729,7 @@ impl LibrarySidebar {
                 apply_theme(updated.theme);
                 webkit_settings.set_enable_javascript(updated.enable_javascript);
                 webkit_settings.set_enable_developer_extras(updated.enable_developer_extras);
+                webkit_settings.set_enable_page_cache(!updated.memory_saver);
                 *current_settings.borrow_mut() = updated;
 
                 if tab_layout != prev_layout {
@@ -1669,8 +1767,16 @@ impl LibrarySidebar {
             suggestions_switch.connect_active_notify(move |_| apply());
         }
         {
-            let apply = apply_and_save;
+            let apply = apply_and_save.clone();
             session_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save.clone();
+            memory_saver_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            memory_saver_scale.connect_value_changed(move |_| apply());
         }
 
         let scrolled = ScrolledWindow::builder()

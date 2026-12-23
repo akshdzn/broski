@@ -1,15 +1,82 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use gtk4::{Image, gdk, gio, glib};
 use webkit6::prelude::*;
 use webkit6::{NetworkSession, WebView};
 
-const MAX_FAVICON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_FAVICON_BYTES: usize = 512 * 1024;
+const MAX_FAVICON_CACHE_ENTRIES: usize = 200;
+
+struct LruCache<V> {
+    capacity: usize,
+    entries: HashMap<String, V>,
+    order: VecDeque<String>,
+}
+
+impl<V: Clone> LruCache<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<V> {
+        let val = self.entries.get(key)?.clone();
+        self.touch(key);
+        Some(val)
+    }
+
+    fn insert(&mut self, key: String, value: V) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.entries.contains_key(&key) {
+            self.entries.insert(key.clone(), value);
+            self.touch(&key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, value);
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn touch(&mut self, key: &str) {
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key.to_string());
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
 
 thread_local! {
-    static FAVICON_CACHE: RefCell<HashMap<String, gdk::Texture>> = RefCell::new(HashMap::new());
+    static FAVICON_CACHE: RefCell<LruCache<gdk::Texture>> =
+        RefCell::new(LruCache::new(MAX_FAVICON_CACHE_ENTRIES));
 }
 
 /// Extracts `scheme://host[:port]` for `http://` and `https://` URLs.
@@ -30,7 +97,7 @@ pub fn origin_of(url: &str) -> Option<String> {
 
 pub fn cached_favicon(url: &str) -> Option<gdk::Texture> {
     let origin = origin_of(url)?;
-    FAVICON_CACHE.with(|cache| cache.borrow().get(&origin).cloned())
+    FAVICON_CACHE.with(|cache| cache.borrow_mut().get(&origin))
 }
 
 pub fn cache_favicon(url: &str, texture: &gdk::Texture) {
@@ -236,7 +303,7 @@ fn download_favicon_bytes(url: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::origin_of;
+    use super::{LruCache, origin_of};
 
     #[test]
     fn extracts_http_and_https_origins() {
@@ -250,5 +317,23 @@ mod tests {
         );
         assert_eq!(origin_of("about:blank"), None);
         assert_eq!(origin_of("file:///tmp/test.html"), None);
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used() {
+        let mut cache = LruCache::new(2);
+        cache.insert("a".to_string(), 1);
+        cache.insert("b".to_string(), 2);
+        // Access "a" so "b" becomes least recently used.
+        assert_eq!(cache.get("a"), Some(1));
+        cache.insert("c".to_string(), 3);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get("b"), None);
+        assert_eq!(cache.get("a"), Some(1));
+        assert_eq!(cache.get("c"), Some(3));
+        cache.remove("a");
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
     }
 }
