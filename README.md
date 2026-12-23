@@ -9,7 +9,7 @@ Designed to be invisible and smooth.
 - [x] memory saver
 - [ ] Set as default browser
 - [ ] adblock
-- [ ] nightly builds
+- [ ] custom download manager
 - [ ] in app updater
 - [ ] custom start screen
 - [ ] profiles

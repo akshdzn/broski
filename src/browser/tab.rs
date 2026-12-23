@@ -656,6 +656,7 @@ pub struct BrowserTab {
     scroll_x: Rc<Cell<f64>>,
     scroll_y: Rc<Cell<f64>>,
     pending_scroll: Rc<Cell<Option<(f64, f64)>>>,
+    scroll_handler_id: Option<glib::SignalHandlerId>,
     on_state_changed: Rc<dyn Fn(u64)>,
     on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
 }
@@ -833,6 +834,7 @@ impl BrowserTab {
             scroll_x,
             scroll_y,
             pending_scroll,
+            scroll_handler_id: None,
             on_state_changed: callbacks.on_state_changed.clone(),
             on_find_state_changed: callbacks.on_find_state_changed.clone(),
         }
@@ -862,17 +864,19 @@ impl BrowserTab {
         if let Some(ucm) = web_view.user_content_manager() {
             let sx = scroll_x.clone();
             let sy = scroll_y.clone();
-            ucm.connect_script_message_received(Some("broskiScroll"), move |_, val| {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val.to_str()) {
-                    if let Some(x) = parsed.get("x").and_then(|v| v.as_f64()) {
-                        sx.set(x.max(0.0));
+            let handler_id =
+                ucm.connect_script_message_received(Some("broskiScroll"), move |_, val| {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&val.to_str()) {
+                        if let Some(x) = parsed.get("x").and_then(|v| v.as_f64()) {
+                            sx.set(x.max(0.0));
+                        }
+                        if let Some(y) = parsed.get("y").and_then(|v| v.as_f64()) {
+                            sy.set(y.max(0.0));
+                        }
                     }
-                    if let Some(y) = parsed.get("y").and_then(|v| v.as_f64()) {
-                        sy.set(y.max(0.0));
-                    }
-                }
-            });
+                });
             ucm.register_script_message_handler("broskiScroll", None);
+            self.scroll_handler_id = Some(handler_id);
         }
 
         let last_visit_id: Rc<Cell<Option<i64>>> = Rc::new(Cell::new(None));
@@ -1299,6 +1303,18 @@ impl BrowserTab {
         !uri.is_empty() && !uri.starts_with("broski://")
     }
 
+    fn unregister_scroll_handler(&mut self) {
+        let handler_id = self.scroll_handler_id.take();
+        if let Some(wv) = self.web_view.as_ref()
+            && let Some(ucm) = wv.user_content_manager()
+        {
+            if let Some(id) = handler_id {
+                ucm.disconnect(id);
+            }
+            ucm.unregister_script_message_handler("broskiScroll", None);
+        }
+    }
+
     /// Discards the backing `WebView` and terminates its WebProcess to free RAM,
     /// preserving URL, title, and scroll position for reload on re-activation.
     pub fn discard(&mut self) -> bool {
@@ -1309,6 +1325,7 @@ impl BrowserTab {
         let title = self.display_title();
         let (sx, sy) = self.scroll_position();
 
+        self.unregister_scroll_handler();
         if let Some(wv) = self.web_view.take() {
             self.content_stack.remove(&wv);
             wv.terminate_web_process();
@@ -1703,6 +1720,12 @@ impl BrowserTab {
 
     pub fn scroll_position(&self) -> (f64, f64) {
         (self.scroll_x.get(), self.scroll_y.get())
+    }
+}
+
+impl Drop for BrowserTab {
+    fn drop(&mut self) {
+        self.unregister_scroll_handler();
     }
 }
 
