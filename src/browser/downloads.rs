@@ -21,6 +21,12 @@ pub enum OpenFileOutcome {
     NotOpenable,
 }
 
+struct SpeedTracker {
+    last_time: Instant,
+    last_bytes: i64,
+    bps: f64,
+}
+
 struct DownloadManagerInner {
     db: Database,
     active_webkit: HashMap<i64, Download>,
@@ -28,6 +34,7 @@ struct DownloadManagerInner {
     failed_or_stopped: HashSet<i64>,
     open_when_done: HashSet<i64>,
     save_as_destinations: HashMap<String, PathBuf>,
+    speed_trackers: HashMap<i64, SpeedTracker>,
     listeners: Vec<Rc<dyn Fn()>>,
     started_listeners: Vec<Rc<dyn Fn()>>,
 }
@@ -48,6 +55,7 @@ impl DownloadManager {
                 failed_or_stopped: HashSet::new(),
                 open_when_done: HashSet::new(),
                 save_as_destinations: HashMap::new(),
+                speed_trackers: HashMap::new(),
                 listeners: Vec::new(),
                 started_listeners: Vec::new(),
             })),
@@ -67,6 +75,7 @@ impl DownloadManager {
                 failed_or_stopped: HashSet::new(),
                 open_when_done: HashSet::new(),
                 save_as_destinations: HashMap::new(),
+                speed_trackers: HashMap::new(),
                 listeners: Vec::new(),
                 started_listeners: Vec::new(),
             })),
@@ -111,6 +120,36 @@ impl DownloadManager {
 
     pub fn is_open_when_done(&self, id: i64) -> bool {
         self.inner.borrow().open_when_done.contains(&id)
+    }
+
+    pub fn download_speed_bps(&self, id: i64) -> Option<f64> {
+        self.inner
+            .borrow()
+            .speed_trackers
+            .get(&id)
+            .map(|t| t.bps)
+            .filter(|&bps| bps > 0.0)
+    }
+
+    fn record_speed(&self, id: i64, received: i64, now: Instant) {
+        let mut inner = self.inner.borrow_mut();
+        let tracker = inner.speed_trackers.entry(id).or_insert(SpeedTracker {
+            last_time: now,
+            last_bytes: received,
+            bps: 0.0,
+        });
+        let dt = now.duration_since(tracker.last_time).as_secs_f64();
+        if dt >= 0.25 {
+            let delta_bytes = (received - tracker.last_bytes).max(0) as f64;
+            let instant_bps = delta_bytes / dt;
+            tracker.bps = if tracker.bps <= 0.0 {
+                instant_bps
+            } else {
+                tracker.bps * 0.7 + instant_bps * 0.3
+            };
+            tracker.last_time = now;
+            tracker.last_bytes = received;
+        }
     }
 
     pub fn queue_save_as_destination(&self, url: &str, path: PathBuf) {
@@ -181,10 +220,16 @@ impl DownloadManager {
                 );
                 if let Ok(new_id) = inserted {
                     *id_cell.borrow_mut() = Some(new_id);
-                    dm.inner
-                        .borrow_mut()
-                        .active_webkit
-                        .insert(new_id, dl.clone());
+                    let mut inner = dm.inner.borrow_mut();
+                    inner.active_webkit.insert(new_id, dl.clone());
+                    inner.speed_trackers.insert(
+                        new_id,
+                        SpeedTracker {
+                            last_time: Instant::now(),
+                            last_bytes: 0,
+                            bps: 0.0,
+                        },
+                    );
                 }
                 dm.notify();
                 dm.notify_started();
@@ -234,6 +279,7 @@ impl DownloadManager {
                     .map(|r| r.content_length() as i64)
                     .unwrap_or(0);
                 let received = dl.received_data_length() as i64;
+                dm.record_speed(id, received, now);
                 let _ = dm
                     .inner
                     .borrow()
@@ -286,6 +332,7 @@ impl DownloadManager {
                 let should_open = {
                     let mut inner = dm.inner.borrow_mut();
                     inner.active_webkit.remove(&id);
+                    inner.speed_trackers.remove(&id);
                     let _ = inner
                         .db
                         .update_download_status(id, DownloadStatus::Completed, None);
@@ -311,6 +358,7 @@ impl DownloadManager {
                 let was_cancelled = {
                     let mut inner = dm.inner.borrow_mut();
                     inner.active_webkit.remove(&id);
+                    inner.speed_trackers.remove(&id);
                     inner.failed_or_stopped.insert(id);
                     inner.open_when_done.remove(&id);
                     inner.cancelled_ids.remove(&id)
@@ -344,6 +392,7 @@ impl DownloadManager {
             let mut inner = self.inner.borrow_mut();
             inner.cancelled_ids.insert(id);
             inner.open_when_done.remove(&id);
+            inner.speed_trackers.remove(&id);
             inner.active_webkit.get(&id).cloned()
         };
 
@@ -477,6 +526,22 @@ pub fn format_bytes(bytes: i64) -> String {
     }
 }
 
+pub fn format_speed(bps: f64) -> String {
+    format!("{}/s", format_bytes(bps.max(0.0).round() as i64))
+}
+
+pub fn format_progress_subtitle(received: i64, total: i64, speed_bps: Option<f64>) -> String {
+    let base = if total > 0 {
+        format!("{} / {}", format_bytes(received), format_bytes(total))
+    } else {
+        format!("Downloading ({})", format_bytes(received))
+    };
+    match speed_bps.filter(|&bps| bps > 0.0) {
+        Some(bps) => format!("{base} · {}", format_speed(bps)),
+        None => base,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +565,15 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(2048), "2 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_speed(2.5 * 1024.0 * 1024.0), "2.5 MB/s");
+        assert_eq!(
+            format_progress_subtitle(2048, 4096, Some(1024.0)),
+            "2 KB / 4 KB · 1 KB/s"
+        );
+        assert_eq!(
+            format_progress_subtitle(2048, 0, Some(512.0)),
+            "Downloading (2 KB) · 512 B/s"
+        );
+        assert_eq!(format_progress_subtitle(2048, 4096, None), "2 KB / 4 KB");
     }
 }

@@ -12,7 +12,9 @@ use gtk4::{
 };
 use webkit6::Settings as WebKitSettings;
 
-use crate::browser::downloads::{DownloadManager, OpenFileOutcome, format_bytes};
+use crate::browser::downloads::{
+    DownloadManager, OpenFileOutcome, format_bytes, format_progress_subtitle,
+};
 use crate::browser::favicon;
 use crate::browser::site_data;
 use crate::db::Database;
@@ -763,17 +765,11 @@ impl LibrarySidebar {
                     DownloadStatus::Completed => {
                         format_bytes(entry.total_bytes.max(entry.received_bytes))
                     }
-                    DownloadStatus::InProgress => {
-                        if entry.total_bytes > 0 {
-                            format!(
-                                "{} / {}",
-                                format_bytes(entry.received_bytes),
-                                format_bytes(entry.total_bytes)
-                            )
-                        } else {
-                            format!("Downloading ({})", format_bytes(entry.received_bytes))
-                        }
-                    }
+                    DownloadStatus::InProgress => format_progress_subtitle(
+                        entry.received_bytes,
+                        entry.total_bytes,
+                        dm.download_speed_bps(entry.id),
+                    ),
                     DownloadStatus::Cancelled => "Cancelled".to_string(),
                     DownloadStatus::Failed => entry
                         .error_message

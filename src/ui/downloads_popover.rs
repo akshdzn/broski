@@ -9,7 +9,9 @@ use gtk4::{
     PositionType, ProgressBar, ScrolledWindow, Separator, Widget, glib, pango,
 };
 
-use crate::browser::downloads::{DownloadManager, OpenFileOutcome, format_bytes};
+use crate::browser::downloads::{
+    DownloadManager, OpenFileOutcome, format_bytes, format_progress_subtitle,
+};
 use crate::db::models::{DownloadEntry, DownloadStatus};
 use crate::ui::popover_anim::PopoverAnimator;
 
@@ -318,17 +320,11 @@ impl DownloadsPopover {
         }
         match entry.status {
             DownloadStatus::Completed => format_bytes(entry.total_bytes.max(entry.received_bytes)),
-            DownloadStatus::InProgress => {
-                if entry.total_bytes > 0 {
-                    format!(
-                        "{} / {}",
-                        format_bytes(entry.received_bytes),
-                        format_bytes(entry.total_bytes)
-                    )
-                } else {
-                    format!("Downloading ({})", format_bytes(entry.received_bytes))
-                }
-            }
+            DownloadStatus::InProgress => format_progress_subtitle(
+                entry.received_bytes,
+                entry.total_bytes,
+                self.download_manager.download_speed_bps(entry.id),
+            ),
             DownloadStatus::Cancelled => "Cancelled".to_string(),
             DownloadStatus::Failed => entry
                 .error_message
