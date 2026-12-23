@@ -7,6 +7,7 @@ Designed to be invisible and smooth.
 
 - [x] resolve logins (fix popups)
 - [ ] Set as default browser
+- [ ] adblock
 - [ ] nightly builds
 - [ ] in app updater
 - [ ] custom start screen
