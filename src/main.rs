@@ -55,6 +55,15 @@ fn main() -> glib::ExitCode {
             }
         }
 
+        gtk4::Window::set_default_icon_name(APP_ID);
+        if let Some(display) = gtk4::gdk::Display::default() {
+            let icon_theme = gtk4::IconTheme::for_display(&display);
+            let local_icons = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("data/icons");
+            if local_icons.is_dir() {
+                icon_theme.add_search_path(&local_icons);
+            }
+        }
+
         let browser = BrowserWindow::new(app, db, settings);
         browser.present();
         browser.open_initial_tabs();

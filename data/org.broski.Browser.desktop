@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=broski
+Comment=Lightweight Linux browser
+Exec=broski %U
+Icon=org.broski.Browser
+Type=Application
+Categories=Network;WebBrowser;
+StartupWMClass=org.broski.Browser
+Terminal=false

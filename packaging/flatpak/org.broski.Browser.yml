@@ -1,0 +1,38 @@
+app-id: org.broski.Browser
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: broski
+
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=xdg-download
+  - --filesystem=xdg-run/pipewire-0:ro
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/broski/cargo
+
+modules:
+  - name: broski
+    buildsystem: simple
+    build-options:
+      build-args:
+        - --share=network
+    build-commands:
+      - cargo build --release --locked
+      - install -Dm755 target/release/broski /app/bin/broski
+      - install -Dm644 data/org.broski.Browser.desktop /app/share/applications/org.broski.Browser.desktop
+      - install -Dm644 data/icons/hicolor/256x256/apps/org.broski.Browser.png /app/share/icons/hicolor/256x256/apps/org.broski.Browser.png
+      - install -Dm644 data/icons/hicolor/512x512/apps/org.broski.Browser.png /app/share/icons/hicolor/512x512/apps/org.broski.Browser.png
+    sources:
+      - type: dir
+        path: ../..
