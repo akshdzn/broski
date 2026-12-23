@@ -6,7 +6,7 @@ use gtk4::{
     ProgressBar, Window, gdk, glib, pango,
 };
 use webkit6::prelude::*;
-use webkit6::WebView;
+use webkit6::{NavigationType, WebView};
 
 use crate::browser::tab::{CreateWebViewCallback, connect_middle_click_new_tab};
 
@@ -26,13 +26,45 @@ pub fn should_open_as_popup(
     has_size || hides_chrome
 }
 
-/// Checks a WebKit `WebView`'s `WindowProperties` to decide between popup window and tab.
-pub fn is_popup_window(web_view: &WebView) -> bool {
+/// Checks both the triggering `NavigationType` and the WebKit `WebView`'s `WindowProperties`
+/// so normal link clicks and form submissions always open as tabs even if WebKit sets
+/// non-default window properties.
+pub fn should_open_as_popup_for_nav(
+    nav_type: NavigationType,
+    width: i32,
+    height: i32,
+    toolbar_visible: bool,
+    menubar_visible: bool,
+    locationbar_visible: bool,
+    statusbar_visible: bool,
+) -> bool {
+    if matches!(
+        nav_type,
+        NavigationType::LinkClicked
+            | NavigationType::FormSubmitted
+            | NavigationType::FormResubmitted
+    ) {
+        return false;
+    }
+    should_open_as_popup(
+        width,
+        height,
+        toolbar_visible,
+        menubar_visible,
+        locationbar_visible,
+        statusbar_visible,
+    )
+}
+
+/// Checks a WebKit `WebView`'s `WindowProperties` and originating `NavigationType`
+/// to decide between popup window and tab.
+pub fn is_popup_window(web_view: &WebView, nav_type: NavigationType) -> bool {
     let Some(props) = web_view.window_properties() else {
         return false;
     };
     let geom = props.geometry();
-    should_open_as_popup(
+    should_open_as_popup_for_nav(
+        nav_type,
         geom.width(),
         geom.height(),
         props.is_toolbar_visible(),
@@ -316,7 +348,9 @@ impl PopupWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_popup_size, should_open_as_popup};
+    use webkit6::NavigationType;
+
+    use super::{resolve_popup_size, should_open_as_popup, should_open_as_popup_for_nav};
 
     #[test]
     fn default_window_properties_open_as_tab() {
@@ -336,6 +370,46 @@ mod tests {
         assert!(should_open_as_popup(0, 0, true, false, true, true));
         assert!(should_open_as_popup(0, 0, true, true, false, true));
         assert!(should_open_as_popup(0, 0, true, true, true, false));
+    }
+
+    #[test]
+    fn link_clicks_and_forms_always_open_as_tab() {
+        assert!(!should_open_as_popup_for_nav(
+            NavigationType::LinkClicked,
+            500,
+            600,
+            false,
+            false,
+            false,
+            false
+        ));
+        assert!(!should_open_as_popup_for_nav(
+            NavigationType::FormSubmitted,
+            0,
+            0,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!should_open_as_popup_for_nav(
+            NavigationType::FormResubmitted,
+            400,
+            400,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(should_open_as_popup_for_nav(
+            NavigationType::Other,
+            500,
+            600,
+            true,
+            true,
+            true,
+            true
+        ));
     }
 
     #[test]

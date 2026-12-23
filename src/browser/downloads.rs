@@ -29,6 +29,7 @@ struct DownloadManagerInner {
     open_when_done: HashSet<i64>,
     save_as_destinations: HashMap<String, PathBuf>,
     listeners: Vec<Rc<dyn Fn()>>,
+    started_listeners: Vec<Rc<dyn Fn()>>,
 }
 
 #[derive(Clone)]
@@ -48,6 +49,7 @@ impl DownloadManager {
                 open_when_done: HashSet::new(),
                 save_as_destinations: HashMap::new(),
                 listeners: Vec::new(),
+                started_listeners: Vec::new(),
             })),
         };
         if let Some(session) = NetworkSession::default() {
@@ -66,6 +68,7 @@ impl DownloadManager {
                 open_when_done: HashSet::new(),
                 save_as_destinations: HashMap::new(),
                 listeners: Vec::new(),
+                started_listeners: Vec::new(),
             })),
         };
         manager.attach_to_session(session);
@@ -76,8 +79,19 @@ impl DownloadManager {
         self.inner.borrow_mut().listeners.push(listener);
     }
 
+    pub fn subscribe_started(&self, listener: Rc<dyn Fn()>) {
+        self.inner.borrow_mut().started_listeners.push(listener);
+    }
+
     fn notify(&self) {
         let listeners = self.inner.borrow().listeners.clone();
+        for cb in listeners {
+            cb();
+        }
+    }
+
+    fn notify_started(&self) {
+        let listeners = self.inner.borrow().started_listeners.clone();
         for cb in listeners {
             cb();
         }
@@ -173,6 +187,7 @@ impl DownloadManager {
                         .insert(new_id, dl.clone());
                 }
                 dm.notify();
+                dm.notify_started();
                 true
             });
         }

@@ -1,13 +1,15 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry, EventControllerFocus,
-    EventControllerKey, EventControllerLegacy, EventControllerMotion, GestureClick, HeaderBar,
-    Orientation, Overflow, Overlay, PackType, PositionType, ProgressBar, PropagationPhase,
-    Revealer, RevealerTransitionType, Stack, WindowControls, WindowHandle, Align, gdk, gio, glib,
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, CssProvider, Entry,
+    EventControllerFocus, EventControllerKey, EventControllerLegacy, EventControllerMotion, Fixed,
+    GestureClick, HeaderBar, Image, Orientation, Overflow, Overlay, PackType, PositionType,
+    ProgressBar, PropagationPhase, Revealer, RevealerTransitionType, Settings, Stack,
+    WindowControls, WindowHandle, gdk, gio, glib, graphene,
 };
 use webkit6::prelude::*;
 use webkit6::{NavigationAction, Settings as WebKitSettings, WebView};
@@ -558,6 +560,14 @@ button.more-options-quick-btn:active {
     font-size: 0.82em;
     font-weight: 500;
 }
+.flying-download-badge {
+    min-width: 34px;
+    min-height: 34px;
+    border-radius: 999px;
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    box-shadow: 0 6px 16px alpha(black, 0.35);
+}
 .history-list {
     background-color: transparent;
 }
@@ -803,6 +813,9 @@ pub struct BrowserWindow {
     tab_strip: GtkBox,
     tab_sidebar: TabSidebar,
     window_controls_revealer: Revealer,
+    window_overlay: Overlay,
+    download_anim_layer: Fixed,
+    last_mouse_pos: Rc<Cell<Option<(f64, f64)>>>,
     stack: Stack,
     library_sidebar: LibrarySidebar,
     back_btn: Button,
@@ -1394,7 +1407,38 @@ impl BrowserWindow {
             });
         }
 
-        window.set_child(Some(&root));
+        let download_anim_layer = Fixed::new();
+        download_anim_layer.set_halign(Align::Fill);
+        download_anim_layer.set_valign(Align::Fill);
+        download_anim_layer.set_can_target(false);
+        download_anim_layer.set_visible(false);
+
+        let window_overlay = Overlay::new();
+        window_overlay.set_hexpand(true);
+        window_overlay.set_vexpand(true);
+        window_overlay.set_child(Some(&root));
+        window_overlay.add_overlay(&download_anim_layer);
+        window_overlay.set_measure_overlay(&download_anim_layer, false);
+        window_overlay.set_clip_overlay(&download_anim_layer, false);
+
+        let last_mouse_pos: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+        let mouse_tracker = EventControllerMotion::new();
+        mouse_tracker.set_propagation_phase(PropagationPhase::Capture);
+        {
+            let pos = last_mouse_pos.clone();
+            mouse_tracker.connect_enter(move |_, x, y| {
+                pos.set(Some((x, y)));
+            });
+        }
+        {
+            let pos = last_mouse_pos.clone();
+            mouse_tracker.connect_motion(move |_, x, y| {
+                pos.set(Some((x, y)));
+            });
+        }
+        window_overlay.add_controller(mouse_tracker);
+
+        window.set_child(Some(&window_overlay));
 
         let browser = Self {
             window,
@@ -1408,6 +1452,9 @@ impl BrowserWindow {
             tab_strip,
             tab_sidebar,
             window_controls_revealer,
+            window_overlay,
+            download_anim_layer,
+            last_mouse_pos,
             stack,
             library_sidebar,
             back_btn,
@@ -2038,13 +2085,8 @@ impl BrowserWindow {
 
         {
             let b = self.clone();
-            self.downloads_btn.connect_clicked(move |btn| {
-                let pos = if b.app_settings.borrow().tab_layout == TabLayoutMode::Vertical {
-                    PositionType::Top
-                } else {
-                    PositionType::Bottom
-                };
-                b.downloads_popover.open_for(btn, pos);
+            self.downloads_btn.connect_clicked(move |_| {
+                b.open_downloads_popover();
             });
         }
 
@@ -2100,6 +2142,123 @@ impl BrowserWindow {
                 btn.set_visible(dm.has_downloads());
             }));
         }
+
+        {
+            let b = self.clone();
+            self.download_manager.subscribe_started(Rc::new(move || {
+                b.animate_download_start();
+            }));
+        }
+    }
+
+    fn open_downloads_popover(&self) {
+        let pos = if self.app_settings.borrow().tab_layout == TabLayoutMode::Vertical {
+            PositionType::Top
+        } else {
+            PositionType::Bottom
+        };
+        self.downloads_popover.open_for(&self.downloads_btn, pos);
+    }
+
+    fn animate_download_start(&self) {
+        self.downloads_btn.set_visible(true);
+        let animations_enabled = Settings::default().is_none_or(|s| s.is_gtk_enable_animations());
+        if !animations_enabled {
+            self.open_downloads_popover();
+            return;
+        }
+
+        let b = self.clone();
+        glib::idle_add_local_once(move || {
+            let btn_w = b.downloads_btn.width() as f32;
+            let btn_h = b.downloads_btn.height() as f32;
+            if btn_w <= 0.0 || btn_h <= 0.0 || !b.downloads_btn.is_mapped() {
+                b.open_downloads_popover();
+                return;
+            }
+            let Some(end_pt) = b.downloads_btn.compute_point(
+                &b.window_overlay,
+                &graphene::Point::new(btn_w / 2.0, btn_h / 2.0),
+            ) else {
+                b.open_downloads_popover();
+                return;
+            };
+
+            let (start_x, start_y) = b.last_mouse_pos.get().unwrap_or_else(|| {
+                (
+                    b.window_overlay.width() as f64 / 2.0,
+                    b.window_overlay.height() as f64 / 2.0,
+                )
+            });
+            let end_x = end_pt.x() as f64;
+            let end_y = end_pt.y() as f64;
+
+            const BADGE_SIZE: f64 = 34.0;
+            const DURATION_MS: f64 = 480.0;
+
+            let badge = GtkBox::new(Orientation::Horizontal, 0);
+            badge.set_halign(Align::Center);
+            badge.set_valign(Align::Center);
+            badge.set_can_target(false);
+            badge.add_css_class("flying-download-badge");
+
+            let icon = Image::from_icon_name("folder-download-symbolic");
+            icon.set_pixel_size(18);
+            icon.set_hexpand(true);
+            icon.set_vexpand(true);
+            icon.set_halign(Align::Center);
+            icon.set_valign(Align::Center);
+            badge.append(&icon);
+
+            b.download_anim_layer.set_visible(true);
+            b.download_anim_layer.put(
+                &badge,
+                start_x - BADGE_SIZE / 2.0,
+                start_y - BADGE_SIZE / 2.0,
+            );
+
+            let dist = ((end_x - start_x).powi(2) + (end_y - start_y).powi(2)).sqrt();
+            let arc_height = (dist * 0.28).clamp(48.0, 120.0);
+            let start_time = Instant::now();
+            let layer = b.download_anim_layer.clone();
+            let b_done = b.clone();
+
+            badge.add_tick_callback(move |widget, _| {
+                let elapsed = start_time.elapsed().as_secs_f64() * 1000.0;
+                let t = (elapsed / DURATION_MS).clamp(0.0, 1.0);
+                // Smooth cubic ease-in-out
+                let eased = if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                };
+                let x = start_x + (end_x - start_x) * eased;
+                let linear_y = start_y + (end_y - start_y) * eased;
+                let y = linear_y - arc_height * 4.0 * t * (1.0 - t);
+
+                layer.move_(widget, x - BADGE_SIZE / 2.0, y - BADGE_SIZE / 2.0);
+
+                // Quick fade-in at launch and gentle fade-out as it lands in the button.
+                let opacity = if t < 0.12 {
+                    t / 0.12
+                } else if t > 0.88 {
+                    (1.0 - t) / 0.12
+                } else {
+                    1.0
+                };
+                widget.set_opacity(opacity);
+
+                if t >= 1.0 {
+                    layer.remove(widget);
+                    if layer.first_child().is_none() {
+                        layer.set_visible(false);
+                    }
+                    b_done.open_downloads_popover();
+                    return glib::ControlFlow::Break;
+                }
+                glib::ControlFlow::Continue
+            });
+        });
     }
 
     fn register_actions(&self) {
@@ -2449,8 +2608,9 @@ impl BrowserWindow {
     fn handle_create_web_view(
         &self,
         parent_wv: &WebView,
-        _nav_action: &NavigationAction,
+        nav_action: &NavigationAction,
     ) -> Option<gtk4::Widget> {
+        let nav_type = nav_action.navigation_type();
         enum ChildViewTarget {
             Pending,
             Tab,
@@ -2491,7 +2651,7 @@ impl BrowserWindow {
                     return;
                 };
 
-                if is_popup_window(wv) {
+                if is_popup_window(wv, nav_type) {
                     let create_cb = {
                         let b = b.clone();
                         Rc::new(move |p: &WebView, nav: &NavigationAction| {
