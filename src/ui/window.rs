@@ -71,6 +71,26 @@ headerbar {
     font-weight: bold;
     opacity: 1.0;
 }
+.browser-tab.tab-enter-left,
+.browser-tab.active-tab.tab-enter-left,
+.browser-tab.vertical-tab.tab-enter-left,
+.browser-tab.vertical-tab.active-tab.tab-enter-left {
+    transform: translateX(-36px);
+    opacity: 0;
+}
+.browser-tab.tab-enter-top,
+.browser-tab.active-tab.tab-enter-top {
+    transform: translateY(-20px);
+    opacity: 0;
+}
+.browser-tab.tab-enter-active,
+.browser-tab.active-tab.tab-enter-active,
+.browser-tab.vertical-tab.tab-enter-active,
+.browser-tab.vertical-tab.active-tab.tab-enter-active {
+    transform: translate(0, 0);
+    transition: transform 220ms cubic-bezier(0.22, 1.0, 0.36, 1.0),
+                opacity 180ms ease-out;
+}
 .tab-title-btn,
 .tab-title-btn:hover,
 .tab-title-btn:active,
@@ -631,15 +651,15 @@ button.more-options-quick-btn:active {
 .popup-url {
     font-size: 0.78em;
 }
-.popover-anim-content {
+popover.popover-anim > contents {
     transform-origin: top center;
     transform: scale(0.92) translateY(-6px);
     transition: transform 180ms cubic-bezier(0.22, 1.2, 0.36, 1.0);
 }
-.popover-anim-content.popover-anim-open {
+popover.popover-anim.popover-anim-open > contents {
     transform: scale(1) translateY(0);
 }
-.popover-anim-content.popover-anim-closing {
+popover.popover-anim.popover-anim-closing > contents {
     transform: scale(0.94) translateY(-4px);
     transition: transform 110ms cubic-bezier(0.4, 0.0, 1.0, 1.0);
 }
@@ -923,6 +943,7 @@ impl BrowserWindow {
         let tab_strip = GtkBox::new(Orientation::Horizontal, 0);
         tab_strip.set_homogeneous(true);
         tab_strip.set_hexpand(true);
+        tab_strip.set_overflow(Overflow::Hidden);
 
         // 3. Thin load progress bar overlaid at the bottom of the URL bar
         let progress_bar = ProgressBar::new();
@@ -2333,6 +2354,7 @@ impl BrowserWindow {
 
         self.tab_strip.append(&tab.tab_widget);
         self.stack.add_named(&tab.content_stack, Some(&tab.stack_name));
+        tab.play_enter_animation(is_vertical);
         self.tabs.borrow_mut().push(tab);
 
         self.activate_tab(id);

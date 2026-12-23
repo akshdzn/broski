@@ -1,11 +1,13 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use std::time::Duration;
+
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, EventControllerMotion, EventControllerScroll,
-    EventControllerScrollFlags, Image, Label, Orientation, PropagationPhase, Stack, gdk, gio, glib,
-    pango,
+    EventControllerScrollFlags, Image, Label, Orientation, PropagationPhase, Settings, Stack, gdk,
+    gio, glib, pango,
 };
 use webkit6::prelude::*;
 use webkit6::{
@@ -29,6 +31,7 @@ pub type CreateWebViewCallback =
 
 pub const DEFAULT_ZOOM_LEVEL: f64 = 1.0;
 pub const MAX_FIND_MATCHES: u32 = 1000;
+const TAB_SLIDE_ANIM_MS: u32 = 220;
 
 const FIND_HIGHLIGHT_SCRIPT: &str = r#"
 (() => {
@@ -1429,6 +1432,41 @@ impl BrowserTab {
         } else {
             self.tab_widget.remove_css_class("active-tab");
         }
+    }
+
+    /// Prepares and plays the slide-in animation for a newly inserted tab pill.
+    pub fn play_enter_animation(&self, vertical: bool) {
+        if !Settings::default().is_none_or(|s| s.is_gtk_enable_animations()) {
+            return;
+        }
+        let enter_class = if vertical {
+            "tab-enter-left"
+        } else {
+            "tab-enter-top"
+        };
+        self.tab_widget.remove_css_class("tab-enter-left");
+        self.tab_widget.remove_css_class("tab-enter-top");
+        self.tab_widget.remove_css_class("tab-enter-active");
+        self.tab_widget.add_css_class(enter_class);
+
+        let tab_weak = self.tab_widget.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(widget) = tab_weak.upgrade() else {
+                return;
+            };
+            widget.remove_css_class(enter_class);
+            widget.add_css_class("tab-enter-active");
+
+            let cleanup_weak = widget.downgrade();
+            glib::timeout_add_local_once(
+                Duration::from_millis(u64::from(TAB_SLIDE_ANIM_MS) + 40),
+                move || {
+                    if let Some(w) = cleanup_weak.upgrade() {
+                        w.remove_css_class("tab-enter-active");
+                    }
+                },
+            );
+        });
     }
 
     /// Updates tab presentation for horizontal, vertical expanded, or vertical compact mode.

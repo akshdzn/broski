@@ -23,18 +23,14 @@ pub struct PopoverAnimator {
 impl PopoverAnimator {
     pub fn new(popover: &Popover) -> Self {
         let anim_gen = Rc::new(Cell::new(0u64));
-        if let Some(child) = popover.child() {
-            child.add_css_class("popover-anim-content");
-        }
+        popover.add_css_class("popover-anim");
         let pop = popover.clone();
         let gen_closed = anim_gen.clone();
         popover.connect_closed(move |_| {
             gen_closed.set(gen_closed.get().wrapping_add(1));
             pop.set_opacity(1.0);
-            if let Some(child) = pop.child() {
-                child.remove_css_class("popover-anim-open");
-                child.remove_css_class("popover-anim-closing");
-            }
+            pop.remove_css_class("popover-anim-open");
+            pop.remove_css_class("popover-anim-closing");
         });
         Self {
             popover: popover.clone(),
@@ -52,19 +48,15 @@ impl PopoverAnimator {
 
         if !animations_enabled() {
             self.popover.set_opacity(1.0);
-            if let Some(child) = self.popover.child() {
-                child.remove_css_class("popover-anim-closing");
-                child.add_css_class("popover-anim-open");
-            }
+            self.popover.remove_css_class("popover-anim-closing");
+            self.popover.add_css_class("popover-anim-open");
             self.popover.popup();
             return;
         }
 
-        if let Some(child) = self.popover.child() {
-            child.add_css_class("popover-anim-content");
-            child.remove_css_class("popover-anim-closing");
-            child.remove_css_class("popover-anim-open");
-        }
+        self.popover.add_css_class("popover-anim");
+        self.popover.remove_css_class("popover-anim-closing");
+        self.popover.remove_css_class("popover-anim-open");
         self.popover.set_opacity(0.0);
         self.popover.popup();
 
@@ -75,9 +67,7 @@ impl PopoverAnimator {
             if gen_open.get() != id || !pop_open.is_visible() {
                 return;
             }
-            if let Some(child) = pop_open.child() {
-                child.add_css_class("popover-anim-open");
-            }
+            pop_open.add_css_class("popover-anim-open");
         });
 
         let start = Instant::now();
@@ -108,18 +98,14 @@ impl PopoverAnimator {
         if !animations_enabled() || !self.popover.is_visible() {
             self.popover.popdown();
             self.popover.set_opacity(1.0);
-            if let Some(child) = self.popover.child() {
-                child.remove_css_class("popover-anim-open");
-                child.remove_css_class("popover-anim-closing");
-            }
+            self.popover.remove_css_class("popover-anim-open");
+            self.popover.remove_css_class("popover-anim-closing");
             on_done();
             return;
         }
 
-        if let Some(child) = self.popover.child() {
-            child.remove_css_class("popover-anim-open");
-            child.add_css_class("popover-anim-closing");
-        }
+        self.popover.remove_css_class("popover-anim-open");
+        self.popover.add_css_class("popover-anim-closing");
 
         let start_opacity = self.popover.opacity().clamp(0.0, 1.0);
         let start = Instant::now();
@@ -146,10 +132,8 @@ impl PopoverAnimator {
                     }
                     pop.popdown();
                     pop.set_opacity(1.0);
-                    if let Some(child) = pop.child() {
-                        child.remove_css_class("popover-anim-open");
-                        child.remove_css_class("popover-anim-closing");
-                    }
+                    pop.remove_css_class("popover-anim-open");
+                    pop.remove_css_class("popover-anim-closing");
                     if let Some(cb) = on_done.borrow_mut().take() {
                         cb();
                     }
