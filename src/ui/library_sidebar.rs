@@ -108,6 +108,7 @@ impl LibrarySidebar {
         is_private: bool,
         on_open_url: Rc<dyn Fn(&str)>,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
+        on_blur_changed: Rc<dyn Fn(bool)>,
         on_open_changed: Rc<dyn Fn(bool)>,
     ) -> Self {
         let current_section = Rc::new(Cell::new(LibrarySection::History));
@@ -219,8 +220,13 @@ impl LibrarySidebar {
         let (downloads_page, refresh_downloads) = Self::build_downloads_page(download_manager);
         stack.add_named(&downloads_page, Some(LibrarySection::Downloads.as_str()));
 
-        let settings_page =
-            Self::build_settings_page(db, current_settings, webkit_settings, on_layout_changed);
+        let settings_page = Self::build_settings_page(
+            db,
+            current_settings,
+            webkit_settings,
+            on_layout_changed,
+            on_blur_changed,
+        );
         stack.add_named(&settings_page, Some(LibrarySection::Settings.as_str()));
 
         stack.set_visible_child_name(LibrarySection::History.as_str());
@@ -1486,6 +1492,7 @@ impl LibrarySidebar {
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
+        on_blur_changed: Rc<dyn Fn(bool)>,
     ) -> GtkBox {
         const HOMEPAGE_OPTIONS: &[(&str, &str)] = &[
             ("DuckDuckGo", "https://duckduckgo.com"),
@@ -1601,6 +1608,29 @@ impl LibrarySidebar {
         memory_saver_switch.set_active(snapshot.memory_saver);
         memory_saver_switch.set_halign(Align::End);
 
+        let blur_label_box = GtkBox::new(Orientation::Vertical, 1);
+        blur_label_box.set_halign(Align::Start);
+        blur_label_box.set_valign(Align::Center);
+        blur_label_box.set_hexpand(true);
+        let blur_label = Label::new(Some("Window Blur"));
+        blur_label.set_halign(Align::Start);
+        blur_label.set_tooltip_text(Some(
+            "Frosted glass chrome using compositor blur (ext-background-effect-v1)",
+        ));
+        let blur_subtitle = Label::new(Some("Experimental"));
+        blur_subtitle.set_halign(Align::Start);
+        blur_subtitle.add_css_class("dim-label");
+        blur_subtitle.add_css_class("caption");
+        blur_label_box.append(&blur_label);
+        blur_label_box.append(&blur_subtitle);
+        let blur_switch = Switch::new();
+        blur_switch.set_active(snapshot.enable_blur);
+        blur_switch.set_halign(Align::End);
+        blur_switch.set_valign(Align::Center);
+        blur_switch.set_tooltip_text(Some(
+            "Frosted glass chrome using compositor blur (ext-background-effect-v1)",
+        ));
+
         grid.attach(&js_label, 0, 0, 1, 1);
         grid.attach(&js_switch, 1, 0, 1, 1);
         grid.attach(&dev_label, 0, 1, 1, 1);
@@ -1611,6 +1641,8 @@ impl LibrarySidebar {
         grid.attach(&session_switch, 1, 3, 1, 1);
         grid.attach(&memory_saver_label_w, 0, 4, 1, 1);
         grid.attach(&memory_saver_switch, 1, 4, 1, 1);
+        grid.attach(&blur_label_box, 0, 5, 1, 1);
+        grid.attach(&blur_switch, 1, 5, 1, 1);
 
         let memory_saver_box = GtkBox::new(Orientation::Vertical, 4);
         memory_saver_box.set_margin_top(2);
@@ -1680,6 +1712,7 @@ impl LibrarySidebar {
             let session_switch = session_switch.clone();
             let memory_saver_switch = memory_saver_switch.clone();
             let memory_saver_scale = memory_saver_scale.clone();
+            let blur_switch = blur_switch.clone();
             let aggression_value = aggression_value.clone();
             let memory_saver_revealer = memory_saver_revealer.clone();
             Rc::new(move || {
@@ -1690,6 +1723,7 @@ impl LibrarySidebar {
                 let theme = THEME_OPTIONS.get(t_idx).unwrap_or(&THEME_OPTIONS[0]).1;
                 let tab_layout = LAYOUT_OPTIONS.get(l_idx).unwrap_or(&LAYOUT_OPTIONS[0]).1;
                 let memory_saver = memory_saver_switch.is_active();
+                let enable_blur = blur_switch.is_active();
                 let memory_saver_level = memory_saver_scale
                     .value()
                     .round()
@@ -1700,6 +1734,7 @@ impl LibrarySidebar {
 
                 let prev = current_settings.borrow().clone();
                 let prev_layout = prev.tab_layout;
+                let prev_blur = prev.enable_blur;
                 let updated = AppSettings {
                     homepage: HOMEPAGE_OPTIONS
                         .get(h_idx)
@@ -1719,6 +1754,7 @@ impl LibrarySidebar {
                     session_restore: session_switch.is_active(),
                     memory_saver,
                     memory_saver_level,
+                    enable_blur,
                     ..prev
                 };
 
@@ -1734,6 +1770,9 @@ impl LibrarySidebar {
 
                 if tab_layout != prev_layout {
                     on_layout_changed(tab_layout);
+                }
+                if enable_blur != prev_blur {
+                    on_blur_changed(enable_blur);
                 }
             })
         };
@@ -1775,8 +1814,12 @@ impl LibrarySidebar {
             memory_saver_switch.connect_active_notify(move |_| apply());
         }
         {
-            let apply = apply_and_save;
+            let apply = apply_and_save.clone();
             memory_saver_scale.connect_value_changed(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            blur_switch.connect_active_notify(move |_| apply());
         }
 
         let scrolled = ScrolledWindow::builder()

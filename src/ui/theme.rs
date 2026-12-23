@@ -270,9 +270,154 @@ window.private-window .history-list-fade {
 }
 ";
 
+const BLUR_LIGHT_CSS: &str = "
+window.blur-enabled,
+window.blur-enabled.background,
+window.blur-enabled.csd {
+    background-color: rgba(246, 246, 248, 0.72);
+    background-image: none;
+    backdrop-filter: blur(24px);
+}
+
+window.blur-enabled headerbar,
+window.blur-enabled .tab-strip-row,
+window.blur-enabled .library-rail,
+window.blur-enabled .library-content,
+window.blur-enabled .library-horizontal-panel,
+window.blur-enabled .tab-sidebar,
+window.blur-enabled .top-window-controls {
+    background-color: transparent;
+    background-image: none;
+}
+
+window.blur-enabled .clear-data-dialog {
+    background-color: rgba(246, 246, 248, 0.80);
+    background-image: none;
+    backdrop-filter: blur(24px);
+}
+
+window.blur-enabled popover > contents,
+window.blur-enabled popover.background > contents,
+window.blur-enabled popover.menu > contents,
+window.blur-enabled .autocomplete-popover > contents,
+window.blur-enabled .downloads-popover > contents,
+window.blur-enabled .more-options-popover > contents,
+window.blur-enabled .history-context-popover > contents {
+    background-color: rgba(250, 250, 252, 0.80);
+    backdrop-filter: blur(20px);
+}
+
+window.blur-enabled popover > arrow,
+window.blur-enabled popover.background > arrow,
+window.blur-enabled popover.menu > arrow {
+    background-color: rgba(250, 250, 252, 0.80);
+}
+
+window.blur-enabled .history-list-fade {
+    background-image: none;
+}
+";
+
+const BLUR_DARK_CSS: &str = "
+window.blur-enabled,
+window.blur-enabled.background,
+window.blur-enabled.csd {
+    background-color: rgba(17, 17, 17, 0.62);
+    background-image: none;
+    backdrop-filter: blur(24px);
+}
+
+window.blur-enabled headerbar,
+window.blur-enabled .tab-strip-row,
+window.blur-enabled .library-rail,
+window.blur-enabled .library-content,
+window.blur-enabled .library-horizontal-panel,
+window.blur-enabled .tab-sidebar,
+window.blur-enabled .top-window-controls {
+    background-color: transparent;
+    background-image: none;
+}
+
+window.blur-enabled .clear-data-dialog {
+    background-color: rgba(20, 20, 20, 0.78);
+    background-image: none;
+    backdrop-filter: blur(24px);
+}
+
+window.blur-enabled popover > contents,
+window.blur-enabled popover.background > contents,
+window.blur-enabled popover.menu > contents,
+window.blur-enabled .autocomplete-popover > contents,
+window.blur-enabled .downloads-popover > contents,
+window.blur-enabled .more-options-popover > contents,
+window.blur-enabled .history-context-popover > contents {
+    background-color: rgba(22, 22, 22, 0.78);
+    backdrop-filter: blur(20px);
+}
+
+window.blur-enabled popover > arrow,
+window.blur-enabled popover.background > arrow,
+window.blur-enabled popover.menu > arrow {
+    background-color: rgba(22, 22, 22, 0.78);
+}
+
+window.blur-enabled .history-list-fade {
+    background-image: none;
+}
+";
+
+const BLUR_PRIVATE_CSS: &str = "
+window.private-window.blur-enabled,
+window.private-window.blur-enabled.background,
+window.private-window.blur-enabled.csd {
+    background-color: rgba(24, 16, 36, 0.65);
+    background-image: none;
+    backdrop-filter: blur(24px);
+}
+
+window.private-window.blur-enabled headerbar,
+window.private-window.blur-enabled .tab-strip-row,
+window.private-window.blur-enabled .library-rail,
+window.private-window.blur-enabled .library-content,
+window.private-window.blur-enabled .library-horizontal-panel,
+window.private-window.blur-enabled .tab-sidebar,
+window.private-window.blur-enabled .top-window-controls {
+    background-color: transparent;
+    background-image: none;
+}
+
+window.private-window.blur-enabled .clear-data-dialog {
+    background-color: rgba(24, 16, 36, 0.80);
+    background-image: none;
+    backdrop-filter: blur(24px);
+}
+
+window.private-window.blur-enabled popover > contents,
+window.private-window.blur-enabled popover.background > contents,
+window.private-window.blur-enabled popover.menu > contents,
+window.private-window.blur-enabled .autocomplete-popover > contents,
+window.private-window.blur-enabled .downloads-popover > contents,
+window.private-window.blur-enabled .more-options-popover > contents,
+window.private-window.blur-enabled .history-context-popover > contents {
+    background-color: rgba(33, 22, 51, 0.80);
+    backdrop-filter: blur(20px);
+}
+
+window.private-window.blur-enabled popover > arrow,
+window.private-window.blur-enabled popover.background > arrow,
+window.private-window.blur-enabled popover.menu > arrow {
+    background-color: rgba(33, 22, 51, 0.80);
+}
+
+window.private-window.blur-enabled .history-list-fade {
+    background-image: none;
+}
+";
+
 thread_local! {
     static DARK_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
     static PRIVATE_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+    static BLUR_CSS_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
 }
 
 pub fn ensure_private_css_installed() {
@@ -321,5 +466,26 @@ pub fn apply_theme(theme: ThemeMode) {
             p
         });
         provider.load_from_string(if use_dark { DARK_CSS } else { "" });
+    });
+
+    BLUR_CSS_PROVIDER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let provider = slot.get_or_insert_with(|| {
+            let p = CssProvider::new();
+            if let Some(display) = gdk::Display::default() {
+                gtk4::style_context_add_provider_for_display(
+                    &display,
+                    &p,
+                    gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION + 3,
+                );
+            }
+            p
+        });
+        let base = if use_dark {
+            BLUR_DARK_CSS
+        } else {
+            BLUR_LIGHT_CSS
+        };
+        provider.load_from_string(&format!("{base}\n{BLUR_PRIVATE_CSS}"));
     });
 }

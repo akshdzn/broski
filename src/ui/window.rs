@@ -27,6 +27,7 @@ use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, SessionTab, TabLayoutMode, memory_saver_timeout_secs};
 use crate::ui::autocomplete::AutocompletePopup;
+use crate::ui::blur::BlurController;
 use crate::ui::downloads_popover::DownloadsPopover;
 use crate::ui::find_bar::FindBar;
 use crate::ui::library_sidebar::{LibrarySection, LibrarySidebar};
@@ -905,6 +906,7 @@ impl BrowserWindow {
         if saved_window_maximized.get() {
             window.maximize();
         }
+        let blur_controller = BlurController::new(&window, initial_settings.enable_blur);
 
         let webkit_settings = WebKitSettings::new();
         webkit_settings.set_enable_javascript(initial_settings.enable_javascript);
@@ -1186,6 +1188,12 @@ impl BrowserWindow {
                     if let Some(cb) = layout_changed_cb.borrow().as_ref() {
                         cb(mode);
                     }
+                })
+            },
+            {
+                let blur_controller = blur_controller.clone();
+                Rc::new(move |enabled| {
+                    blur_controller.set_enabled(enabled);
                 })
             },
             {

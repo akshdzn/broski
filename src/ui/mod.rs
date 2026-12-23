@@ -1,4 +1,5 @@
 pub mod autocomplete;
+pub mod blur;
 pub mod clear_data_dialog;
 pub mod downloads_popover;
 pub mod find_bar;

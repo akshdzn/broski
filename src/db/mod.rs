@@ -292,6 +292,7 @@ impl Database {
                         settings.memory_saver_level = lvl.min(4);
                     }
                 }
+                "enable_blur" => settings.enable_blur = value == "true",
                 "window_width" => {
                     if let Ok(w) = value.parse::<i32>()
                         && w >= 320
@@ -365,6 +366,14 @@ impl Database {
                 },
             ),
             ("memory_saver_level", mem_level_str.as_str()),
+            (
+                "enable_blur",
+                if settings.enable_blur {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
             ("window_width", width_str.as_str()),
             ("window_height", height_str.as_str()),
             (
@@ -787,6 +796,7 @@ mod tests {
             session_restore: true,
             memory_saver: true,
             memory_saver_level: 3,
+            enable_blur: true,
             window_width: 1440,
             window_height: 900,
             window_maximized: true,
