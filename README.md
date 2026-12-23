@@ -6,6 +6,7 @@ Designed to be invisible and smooth.
 ## Todo
 
 - [x] resolve logins (fix popups)
+- [ ] Set as default browser
 - [ ] nightly builds
 - [ ] in app updater
 - [ ] custom start screen
