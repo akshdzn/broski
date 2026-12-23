@@ -122,6 +122,7 @@ impl PopupWindow {
 
         let header_bar = HeaderBar::new();
         header_bar.set_show_title_buttons(true);
+        header_bar.set_decoration_layout(Some(":minimize,maximize,close"));
 
         let back_btn = Button::from_icon_name("go-previous-symbolic");
         back_btn.set_tooltip_text(Some("Back (Alt+Left)"));

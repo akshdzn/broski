@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 
-use gtk4::prelude::*;
-use gtk4::{CssProvider, InterfaceColorScheme, gdk, gio};
+use gtk4::{CssProvider, gdk};
+use libadwaita::{ColorScheme, StyleManager};
 
 use crate::db::models::ThemeMode;
 
@@ -293,40 +293,18 @@ pub fn ensure_private_css_installed() {
     });
 }
 
-fn is_system_dark(gtk_settings: &gtk4::Settings) -> bool {
-    if gtk_settings.gtk_interface_color_scheme() == InterfaceColorScheme::Dark
-        || gtk_settings
-            .gtk_theme_name()
-            .is_some_and(|n| n.to_ascii_lowercase().contains("dark"))
-    {
-        return true;
-    }
-    gio::SettingsSchemaSource::default()
-        .and_then(|s| s.lookup("org.gnome.desktop.interface", true))
-        .is_some_and(|_| {
-            gio::Settings::new("org.gnome.desktop.interface").string("color-scheme")
-                == "prefer-dark"
-        })
-}
-
 pub fn apply_theme(theme: ThemeMode) {
-    let Some(gtk_settings) = gtk4::Settings::default() else {
-        return;
-    };
+    let style_manager = StyleManager::default();
     match theme {
-        ThemeMode::Device => gtk_settings.reset_property("gtk-interface-color-scheme"),
-        ThemeMode::Light => {
-            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Light);
-        }
-        ThemeMode::Dark => {
-            gtk_settings.set_gtk_interface_color_scheme(InterfaceColorScheme::Dark);
-        }
+        ThemeMode::Device => style_manager.set_color_scheme(ColorScheme::Default),
+        ThemeMode::Light => style_manager.set_color_scheme(ColorScheme::ForceLight),
+        ThemeMode::Dark => style_manager.set_color_scheme(ColorScheme::ForceDark),
     }
 
     let use_dark = match theme {
         ThemeMode::Dark => true,
         ThemeMode::Light => false,
-        ThemeMode::Device => is_system_dark(&gtk_settings),
+        ThemeMode::Device => style_manager.is_dark(),
     };
 
     DARK_CSS_PROVIDER.with(|cell| {

@@ -923,6 +923,7 @@ impl BrowserWindow {
         // 1. Integrated Titlebar + Top Toolbar (Safari-style)
         let header_bar = HeaderBar::new();
         header_bar.set_show_title_buttons(true);
+        header_bar.set_decoration_layout(Some(":minimize,maximize,close"));
         window.set_titlebar(Some(&header_bar));
 
         let back_btn = Button::from_icon_name("go-previous-symbolic");

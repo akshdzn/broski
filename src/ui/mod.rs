@@ -2,6 +2,7 @@ pub mod autocomplete;
 pub mod clear_data_dialog;
 pub mod downloads_popover;
 pub mod find_bar;
+pub mod icons;
 pub mod library_sidebar;
 pub mod more_options_popover;
 pub mod permission_prompt;

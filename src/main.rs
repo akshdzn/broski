@@ -2,9 +2,9 @@ mod browser;
 mod db;
 mod ui;
 
-use gtk4::Application;
 use gtk4::glib;
 use gtk4::prelude::*;
+use libadwaita as adw;
 
 use db::Database;
 use db::models::AppSettings;
@@ -13,7 +13,14 @@ use ui::window::BrowserWindow;
 const APP_ID: &str = "org.broski.Browser";
 
 fn main() -> glib::ExitCode {
-    let app = Application::builder().application_id(APP_ID).build();
+    // Ignore host GTK_THEME overrides so libadwaita always renders identically
+    // across desktop environments (including KDE Plasma).
+    // SAFETY: called at the very start of main before any threads are spawned.
+    unsafe {
+        std::env::remove_var("GTK_THEME");
+    }
+
+    let app = adw::Application::builder().application_id(APP_ID).build();
 
     app.set_accels_for_action("win.new-tab", &["<Ctrl>t"]);
     app.set_accels_for_action("win.new-private-tab", &["<Ctrl><Shift>n"]);
@@ -69,9 +76,10 @@ fn main() -> glib::ExitCode {
             if local_icons.is_dir() {
                 icon_theme.add_search_path(&local_icons);
             }
+            ui::icons::install_material_icon_theme(&display);
         }
 
-        let browser = BrowserWindow::new(app, db, settings);
+        let browser = BrowserWindow::new(app.upcast_ref::<gtk4::Application>(), db, settings);
         browser.present();
         browser.open_initial_tabs();
     });

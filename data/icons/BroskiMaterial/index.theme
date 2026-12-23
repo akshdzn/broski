@@ -1,0 +1,12 @@
+[Icon Theme]
+Name=BroskiMaterial
+Comment=Material Symbols Rounded icons with Adwaita fallback
+Inherits=Adwaita
+Directories=scalable/actions
+
+[scalable/actions]
+Size=16
+MinSize=8
+MaxSize=512
+Type=Scalable
+Context=Actions
