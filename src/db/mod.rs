@@ -254,43 +254,6 @@ impl Database {
         Ok(())
     }
 
-    /// Seeds realistic dummy history entries when the history table is empty.
-    pub fn seed_dummy_history_if_empty(&self) -> rusqlite::Result<()> {
-        let count: i64 = self
-            .conn
-            .borrow()
-            .query_row("SELECT COUNT(*) FROM history", [], |r| r.get(0))?;
-        if count > 0 {
-            return Ok(());
-        }
-        let now = Self::now_unix_secs();
-        let entries: &[(&str, &str, i64)] = &[
-            ("https://www.google.com/", "Google", 60),
-            ("https://www.youtube.com/", "YouTube", 300),
-            ("https://github.com/akshdzn/broski", "akshdzn/broski — GitHub", 600),
-            ("https://docs.rs/gtk4/latest/gtk4/", "gtk4 - Rust", 900),
-            ("https://www.wikipedia.org/", "Wikipedia", 1400),
-            ("https://news.ycombinator.com/", "Hacker News", 2100),
-            ("https://www.reddit.com/r/rust/", "r/rust — Reddit", 3200),
-            ("https://crates.io/", "crates.io: Rust Package Registry", 4800),
-            ("https://www.google.com/search?q=minecraft", "minecraft - Google Search", 5400),
-            ("https://archlinux.org/", "Arch Linux", 7200),
-            ("https://duckduckgo.com/", "DuckDuckGo — Privacy, simplified.", 90000),
-            ("https://stackoverflow.com/", "Stack Overflow", 93600),
-            ("https://www.rust-lang.org/", "Rust Programming Language", 97200),
-        ];
-        let mut conn = self.conn.borrow_mut();
-        let tx = conn.transaction()?;
-        for (url, title, age_secs) in entries {
-            tx.execute(
-                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-                params![url, title, now - age_secs],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
     pub fn load_settings(&self) -> rusqlite::Result<AppSettings> {
         let conn = self.conn.borrow();
         let mut settings = AppSettings::default();
