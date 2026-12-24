@@ -5,13 +5,14 @@ use std::time::Duration;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, GestureClick, Grid, Image, Label, ListItem, ListView,
+    Align, Box as GtkBox, Button, DropDown, GestureClick, Image, Label, ListItem, ListView,
     NoSelection, Orientation, Overflow, Overlay, PolicyType, Popover, ProgressBar, Revealer,
-    RevealerTransitionType, Scale, ScrolledWindow, SearchEntry, SignalListItemFactory, Stack,
-    Switch, Window, gdk, gio, glib, pango,
+    RevealerTransitionType, Scale, ScrolledWindow, SearchEntry, Separator, SignalListItemFactory,
+    Stack, Switch, Window, gdk, gio, glib, pango,
 };
 use webkit6::Settings as WebKitSettings;
 
+use crate::browser::adblock::AdblockManager;
 use crate::browser::downloads::{
     DownloadManager, OpenFileOutcome, format_bytes, format_progress_subtitle,
 };
@@ -105,10 +106,12 @@ impl LibrarySidebar {
         download_manager: DownloadManager,
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
+        adblock: AdblockManager,
         is_private: bool,
         on_open_url: Rc<dyn Fn(&str)>,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
         on_blur_changed: Rc<dyn Fn(bool)>,
+        on_itp_changed: Rc<dyn Fn(bool)>,
         on_open_changed: Rc<dyn Fn(bool)>,
     ) -> Self {
         let current_section = Rc::new(Cell::new(LibrarySection::History));
@@ -224,8 +227,10 @@ impl LibrarySidebar {
             db,
             current_settings,
             webkit_settings,
+            adblock,
             on_layout_changed,
             on_blur_changed,
+            on_itp_changed,
         );
         stack.add_named(&settings_page, Some(LibrarySection::Settings.as_str()));
 
@@ -1491,8 +1496,10 @@ impl LibrarySidebar {
         db: Database,
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
+        adblock: AdblockManager,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
         on_blur_changed: Rc<dyn Fn(bool)>,
+        on_itp_changed: Rc<dyn Fn(bool)>,
     ) -> GtkBox {
         const HOMEPAGE_OPTIONS: &[(&str, &str)] = &[
             ("DuckDuckGo", "https://duckduckgo.com"),
@@ -1522,140 +1529,233 @@ impl LibrarySidebar {
             ("Horizontal", TabLayoutMode::Horizontal),
         ];
 
-        let inner = GtkBox::new(Orientation::Vertical, 8);
+        let inner = GtkBox::new(Orientation::Vertical, 14);
+        inner.set_margin_top(6);
+        inner.set_margin_bottom(12);
         inner.set_margin_end(4);
 
         let snapshot = current_settings.borrow().clone();
 
-        let home_label = Label::new(Some("Homepage"));
-        home_label.set_halign(Align::Start);
+        let make_section = |title: &str| -> (GtkBox, GtkBox) {
+            let section = GtkBox::new(Orientation::Vertical, 6);
+            let header = Label::new(Some(title));
+            header.set_halign(Align::Start);
+            header.add_css_class("settings-section-title");
+            let card = GtkBox::new(Orientation::Vertical, 0);
+            card.add_css_class("settings-group");
+            section.append(&header);
+            section.append(&card);
+            (section, card)
+        };
+
+        let make_separator = || -> Separator {
+            let sep = Separator::new(Orientation::Horizontal);
+            sep.add_css_class("settings-separator");
+            sep
+        };
+
+        let make_dropdown_row =
+            |title: &str, options: &[&str], selected: usize| -> (GtkBox, DropDown) {
+                let row = GtkBox::new(Orientation::Vertical, 5);
+                row.add_css_class("settings-row");
+                let label = Label::new(Some(title));
+                label.set_halign(Align::Start);
+                let dropdown = DropDown::from_strings(options);
+                dropdown.set_selected(selected as u32);
+                dropdown.set_hexpand(true);
+                row.append(&label);
+                row.append(&dropdown);
+                (row, dropdown)
+            };
+
+        let make_switch_row = |title: &str,
+                               subtitle: Option<&str>,
+                               active: bool,
+                               tooltip: Option<&str>|
+         -> (GtkBox, Switch) {
+            let row = GtkBox::new(Orientation::Horizontal, 10);
+            row.add_css_class("settings-row");
+            let label_box = GtkBox::new(Orientation::Vertical, 1);
+            label_box.set_halign(Align::Start);
+            label_box.set_valign(Align::Center);
+            label_box.set_hexpand(true);
+            let label = Label::new(Some(title));
+            label.set_halign(Align::Start);
+            label.set_wrap(true);
+            label.set_xalign(0.0);
+            label_box.append(&label);
+            if let Some(sub) = subtitle {
+                let sub_label = Label::new(Some(sub));
+                sub_label.set_halign(Align::Start);
+                sub_label.set_wrap(true);
+                sub_label.set_xalign(0.0);
+                sub_label.add_css_class("dim-label");
+                sub_label.add_css_class("caption");
+                label_box.append(&sub_label);
+            }
+            let switch = Switch::new();
+            switch.set_active(active);
+            switch.set_halign(Align::End);
+            switch.set_valign(Align::Center);
+            if let Some(tip) = tooltip {
+                label.set_tooltip_text(Some(tip));
+                switch.set_tooltip_text(Some(tip));
+            }
+            row.append(&label_box);
+            row.append(&switch);
+            (row, switch)
+        };
+
+        // --- General ---
+        let (general_section, general_card) = make_section("General");
+
         let home_names: Vec<&str> = HOMEPAGE_OPTIONS.iter().map(|(name, _)| *name).collect();
-        let home_dropdown = DropDown::from_strings(&home_names);
         let home_idx = HOMEPAGE_OPTIONS
             .iter()
             .position(|(_, url)| *url == snapshot.homepage)
             .unwrap_or(0);
-        home_dropdown.set_selected(home_idx as u32);
+        let (home_row, home_dropdown) = make_dropdown_row("Homepage", &home_names, home_idx);
 
-        let search_label = Label::new(Some("Search Engine"));
-        search_label.set_halign(Align::Start);
         let search_names: Vec<&str> = SEARCH_OPTIONS.iter().map(|(name, _)| *name).collect();
-        let search_dropdown = DropDown::from_strings(&search_names);
         let search_idx = SEARCH_OPTIONS
             .iter()
             .position(|(_, tmpl)| *tmpl == snapshot.search_engine)
             .unwrap_or(0);
-        search_dropdown.set_selected(search_idx as u32);
+        let (search_row, search_dropdown) =
+            make_dropdown_row("Search Engine", &search_names, search_idx);
 
-        let theme_label = Label::new(Some("Theme"));
-        theme_label.set_halign(Align::Start);
+        let (suggestions_row, suggestions_switch) = make_switch_row(
+            "Search Suggestions",
+            None,
+            snapshot.enable_search_suggestions,
+            None,
+        );
+        let (session_row, session_switch) =
+            make_switch_row("Session Restore", None, snapshot.session_restore, None);
+
+        general_card.append(&home_row);
+        general_card.append(&make_separator());
+        general_card.append(&search_row);
+        general_card.append(&make_separator());
+        general_card.append(&suggestions_row);
+        general_card.append(&make_separator());
+        general_card.append(&session_row);
+
+        // --- Appearance ---
+        let (appearance_section, appearance_card) = make_section("Appearance");
+
         let theme_names: Vec<&str> = THEME_OPTIONS.iter().map(|(name, _)| *name).collect();
-        let theme_dropdown = DropDown::from_strings(&theme_names);
         let theme_idx = THEME_OPTIONS
             .iter()
             .position(|(_, mode)| *mode == snapshot.theme)
             .unwrap_or(0);
-        theme_dropdown.set_selected(theme_idx as u32);
+        let (theme_row, theme_dropdown) = make_dropdown_row("Theme", &theme_names, theme_idx);
 
-        let layout_label = Label::new(Some("Tab Layout"));
-        layout_label.set_halign(Align::Start);
         let layout_names: Vec<&str> = LAYOUT_OPTIONS.iter().map(|(name, _)| *name).collect();
-        let layout_dropdown = DropDown::from_strings(&layout_names);
         let layout_idx = LAYOUT_OPTIONS
             .iter()
             .position(|(_, mode)| *mode == snapshot.tab_layout)
             .unwrap_or(0);
-        layout_dropdown.set_selected(layout_idx as u32);
+        let (layout_row, layout_dropdown) =
+            make_dropdown_row("Tab Layout", &layout_names, layout_idx);
 
-        let grid = Grid::builder()
-            .row_spacing(10)
-            .column_spacing(12)
-            .margin_top(6)
-            .build();
+        let (blur_row, blur_switch) = make_switch_row(
+            "Window Blur",
+            Some("Experimental"),
+            snapshot.enable_blur,
+            Some("Frosted glass chrome using compositor blur (ext-background-effect-v1)"),
+        );
 
-        let js_label = Label::new(Some("JavaScript"));
-        js_label.set_halign(Align::Start);
-        js_label.set_hexpand(true);
-        let js_switch = Switch::new();
-        js_switch.set_active(snapshot.enable_javascript);
-        js_switch.set_halign(Align::End);
+        appearance_card.append(&theme_row);
+        appearance_card.append(&make_separator());
+        appearance_card.append(&layout_row);
+        appearance_card.append(&make_separator());
+        appearance_card.append(&blur_row);
 
-        let dev_label = Label::new(Some("Developer Extras"));
-        dev_label.set_halign(Align::Start);
-        dev_label.set_hexpand(true);
-        let dev_switch = Switch::new();
-        dev_switch.set_active(snapshot.enable_developer_extras);
-        dev_switch.set_halign(Align::End);
+        // --- Privacy ---
+        let (privacy_section, privacy_card) = make_section("Privacy");
 
-        let suggestions_label = Label::new(Some("Search Suggestions"));
-        suggestions_label.set_halign(Align::Start);
-        suggestions_label.set_hexpand(true);
-        let suggestions_switch = Switch::new();
-        suggestions_switch.set_active(snapshot.enable_search_suggestions);
-        suggestions_switch.set_halign(Align::End);
+        let (adblock_row, adblock_switch) = make_switch_row(
+            "Ad & Tracker Blocking",
+            None,
+            snapshot.enable_adblock,
+            None,
+        );
 
-        let session_label = Label::new(Some("Session Restore"));
-        session_label.set_halign(Align::Start);
-        session_label.set_hexpand(true);
-        let session_switch = Switch::new();
-        session_switch.set_active(snapshot.session_restore);
-        session_switch.set_halign(Align::End);
+        let adblock_box = GtkBox::new(Orientation::Horizontal, 8);
+        adblock_box.add_css_class("settings-subrow");
+        let adblock_status_label = Label::new(Some(&adblock.status().label()));
+        adblock_status_label.set_halign(Align::Start);
+        adblock_status_label.set_hexpand(true);
+        adblock_status_label.set_ellipsize(pango::EllipsizeMode::End);
+        adblock_status_label.add_css_class("dim-label");
+        adblock_status_label.add_css_class("caption");
+        let adblock_update_btn = Button::with_label("Update Lists");
+        adblock_update_btn.set_valign(Align::Center);
+        adblock_update_btn.set_halign(Align::End);
+        adblock_box.append(&adblock_status_label);
+        adblock_box.append(&adblock_update_btn);
 
-        let memory_saver_label_w = Label::new(Some("Memory Saver"));
-        memory_saver_label_w.set_halign(Align::Start);
-        memory_saver_label_w.set_hexpand(true);
-        let memory_saver_switch = Switch::new();
-        memory_saver_switch.set_active(snapshot.memory_saver);
-        memory_saver_switch.set_halign(Align::End);
+        let adblock_revealer = Revealer::new();
+        adblock_revealer.set_transition_type(RevealerTransitionType::SlideDown);
+        adblock_revealer.set_transition_duration(180);
+        adblock_revealer.set_reveal_child(snapshot.enable_adblock);
+        adblock_revealer.set_child(Some(&adblock_box));
 
-        let blur_label_box = GtkBox::new(Orientation::Vertical, 1);
-        blur_label_box.set_halign(Align::Start);
-        blur_label_box.set_valign(Align::Center);
-        blur_label_box.set_hexpand(true);
-        let blur_label = Label::new(Some("Window Blur"));
-        blur_label.set_halign(Align::Start);
-        blur_label.set_tooltip_text(Some(
-            "Frosted glass chrome using compositor blur (ext-background-effect-v1)",
-        ));
-        let blur_subtitle = Label::new(Some("Experimental"));
-        blur_subtitle.set_halign(Align::Start);
-        blur_subtitle.add_css_class("dim-label");
-        blur_subtitle.add_css_class("caption");
-        blur_label_box.append(&blur_label);
-        blur_label_box.append(&blur_subtitle);
-        let blur_switch = Switch::new();
-        blur_switch.set_active(snapshot.enable_blur);
-        blur_switch.set_halign(Align::End);
-        blur_switch.set_valign(Align::Center);
-        blur_switch.set_tooltip_text(Some(
-            "Frosted glass chrome using compositor blur (ext-background-effect-v1)",
-        ));
+        {
+            let status_lbl = adblock_status_label.clone();
+            let update_btn = adblock_update_btn.clone();
+            adblock.connect_status_changed(move |st| {
+                status_lbl.set_text(&st.label());
+                update_btn.set_sensitive(!matches!(
+                    st,
+                    crate::browser::adblock::AdblockStatus::Updating
+                ));
+            });
+        }
+        {
+            let adblock_for_btn = adblock.clone();
+            adblock_update_btn.connect_clicked(move |_| {
+                adblock_for_btn.force_update();
+            });
+        }
 
-        grid.attach(&js_label, 0, 0, 1, 1);
-        grid.attach(&js_switch, 1, 0, 1, 1);
-        grid.attach(&dev_label, 0, 1, 1, 1);
-        grid.attach(&dev_switch, 1, 1, 1, 1);
-        grid.attach(&suggestions_label, 0, 2, 1, 1);
-        grid.attach(&suggestions_switch, 1, 2, 1, 1);
-        grid.attach(&session_label, 0, 3, 1, 1);
-        grid.attach(&session_switch, 1, 3, 1, 1);
-        grid.attach(&memory_saver_label_w, 0, 4, 1, 1);
-        grid.attach(&memory_saver_switch, 1, 4, 1, 1);
-        grid.attach(&blur_label_box, 0, 5, 1, 1);
-        grid.attach(&blur_switch, 1, 5, 1, 1);
+        let (itp_row, itp_switch) = make_switch_row(
+            "Tracking Prevention",
+            Some("Intelligent Tracking Prevention (ITP)"),
+            snapshot.enable_itp,
+            None,
+        );
+
+        privacy_card.append(&adblock_row);
+        privacy_card.append(&adblock_revealer);
+        privacy_card.append(&make_separator());
+        privacy_card.append(&itp_row);
+
+        // --- Performance ---
+        let (perf_section, perf_card) = make_section("Performance");
+
+        let (memory_saver_row, memory_saver_switch) = make_switch_row(
+            "Memory Saver",
+            Some("Sleeps idle background tabs to free RAM"),
+            snapshot.memory_saver,
+            None,
+        );
 
         let memory_saver_box = GtkBox::new(Orientation::Vertical, 4);
-        memory_saver_box.set_margin_top(2);
+        memory_saver_box.add_css_class("settings-subrow");
 
         let slider_header = GtkBox::new(Orientation::Horizontal, 8);
         let aggression_title = Label::new(Some("Aggression"));
         aggression_title.set_halign(Align::Start);
         aggression_title.set_hexpand(true);
         aggression_title.add_css_class("dim-label");
+        aggression_title.add_css_class("caption");
 
         let aggression_value = Label::new(Some(memory_saver_label(snapshot.memory_saver_level)));
         aggression_value.set_halign(Align::End);
         aggression_value.add_css_class("dim-label");
+        aggression_value.add_css_class("caption");
 
         slider_header.append(&aggression_title);
         slider_header.append(&aggression_value);
@@ -1675,14 +1775,8 @@ impl LibrarySidebar {
             memory_saver_scale.add_mark(step as f64, gtk4::PositionType::Bottom, None);
         }
 
-        let memory_saver_hint = Label::new(Some("Sleeps idle background tabs to free RAM"));
-        memory_saver_hint.set_halign(Align::Start);
-        memory_saver_hint.set_wrap(true);
-        memory_saver_hint.add_css_class("dim-label");
-
         memory_saver_box.append(&slider_header);
         memory_saver_box.append(&memory_saver_scale);
-        memory_saver_box.append(&memory_saver_hint);
 
         let memory_saver_revealer = Revealer::new();
         memory_saver_revealer.set_transition_type(RevealerTransitionType::SlideDown);
@@ -1690,16 +1784,30 @@ impl LibrarySidebar {
         memory_saver_revealer.set_reveal_child(snapshot.memory_saver);
         memory_saver_revealer.set_child(Some(&memory_saver_box));
 
-        inner.append(&home_label);
-        inner.append(&home_dropdown);
-        inner.append(&search_label);
-        inner.append(&search_dropdown);
-        inner.append(&theme_label);
-        inner.append(&theme_dropdown);
-        inner.append(&layout_label);
-        inner.append(&layout_dropdown);
-        inner.append(&grid);
-        inner.append(&memory_saver_revealer);
+        perf_card.append(&memory_saver_row);
+        perf_card.append(&memory_saver_revealer);
+
+        // --- Advanced ---
+        let (advanced_section, advanced_card) = make_section("Advanced");
+
+        let (js_row, js_switch) =
+            make_switch_row("JavaScript", None, snapshot.enable_javascript, None);
+        let (dev_row, dev_switch) = make_switch_row(
+            "Developer Extras",
+            None,
+            snapshot.enable_developer_extras,
+            None,
+        );
+
+        advanced_card.append(&js_row);
+        advanced_card.append(&make_separator());
+        advanced_card.append(&dev_row);
+
+        inner.append(&general_section);
+        inner.append(&appearance_section);
+        inner.append(&privacy_section);
+        inner.append(&perf_section);
+        inner.append(&advanced_section);
 
         let apply_and_save: Rc<dyn Fn()> = {
             let home_dropdown = home_dropdown.clone();
@@ -1713,6 +1821,10 @@ impl LibrarySidebar {
             let memory_saver_switch = memory_saver_switch.clone();
             let memory_saver_scale = memory_saver_scale.clone();
             let blur_switch = blur_switch.clone();
+            let adblock_switch = adblock_switch.clone();
+            let itp_switch = itp_switch.clone();
+            let adblock_revealer = adblock_revealer.clone();
+            let adblock = adblock.clone();
             let aggression_value = aggression_value.clone();
             let memory_saver_revealer = memory_saver_revealer.clone();
             Rc::new(move || {
@@ -1724,6 +1836,8 @@ impl LibrarySidebar {
                 let tab_layout = LAYOUT_OPTIONS.get(l_idx).unwrap_or(&LAYOUT_OPTIONS[0]).1;
                 let memory_saver = memory_saver_switch.is_active();
                 let enable_blur = blur_switch.is_active();
+                let enable_adblock = adblock_switch.is_active();
+                let enable_itp = itp_switch.is_active();
                 let memory_saver_level = memory_saver_scale
                     .value()
                     .round()
@@ -1731,10 +1845,13 @@ impl LibrarySidebar {
                     as u8;
                 aggression_value.set_text(memory_saver_label(memory_saver_level));
                 memory_saver_revealer.set_reveal_child(memory_saver);
+                adblock_revealer.set_reveal_child(enable_adblock);
 
                 let prev = current_settings.borrow().clone();
                 let prev_layout = prev.tab_layout;
                 let prev_blur = prev.enable_blur;
+                let prev_adblock = prev.enable_adblock;
+                let prev_itp = prev.enable_itp;
                 let updated = AppSettings {
                     homepage: HOMEPAGE_OPTIONS
                         .get(h_idx)
@@ -1755,6 +1872,8 @@ impl LibrarySidebar {
                     memory_saver,
                     memory_saver_level,
                     enable_blur,
+                    enable_adblock,
+                    enable_itp,
                     ..prev
                 };
 
@@ -1773,6 +1892,12 @@ impl LibrarySidebar {
                 }
                 if enable_blur != prev_blur {
                     on_blur_changed(enable_blur);
+                }
+                if enable_adblock != prev_adblock {
+                    adblock.set_enabled(enable_adblock);
+                }
+                if enable_itp != prev_itp {
+                    on_itp_changed(enable_itp);
                 }
             })
         };
@@ -1818,8 +1943,16 @@ impl LibrarySidebar {
             memory_saver_scale.connect_value_changed(move |_| apply());
         }
         {
-            let apply = apply_and_save;
+            let apply = apply_and_save.clone();
             blur_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save.clone();
+            adblock_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            itp_switch.connect_active_notify(move |_| apply());
         }
 
         let scrolled = ScrolledWindow::builder()

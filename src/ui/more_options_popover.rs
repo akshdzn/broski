@@ -4,8 +4,9 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, Image, Label, Orientation, PolicyType, Popover,
-    PositionType, ScrolledWindow, Separator, Stack, StackTransitionType, Widget, pango,
+    Align, Box as GtkBox, Button, DropDown, GestureClick, Image, Label, Orientation, PolicyType,
+    Popover, PositionType, ScrolledWindow, Separator, Stack, StackTransitionType, Switch, Widget,
+    pango,
 };
 
 use crate::browser::permissions::{PermissionDecision, PermissionKind, display_origin};
@@ -16,6 +17,7 @@ const POPOVER_WIDTH: i32 = 276;
 const PERMISSIONS_MAX_HEIGHT: i32 = 290;
 
 pub type SetPermissionCallback = Rc<dyn Fn(&str, PermissionKind, PermissionDecision)>;
+pub type ToggleSiteAdblockCallback = Rc<dyn Fn(&str, bool)>;
 
 /// Arc-inspired page options popover anchored to the address bar.
 #[derive(Clone)]
@@ -32,6 +34,11 @@ pub struct MoreOptionsPopover {
     suppress_updates: Rc<Cell<bool>>,
     settings_section: GtkBox,
     dev_mode_btn: Button,
+    adblock_row: GtkBox,
+    adblock_icon: Image,
+    adblock_subtitle: Label,
+    adblock_switch: Switch,
+    current_adblock_host: Rc<RefCell<Option<String>>>,
     security_pill: GtkBox,
     security_icon: Image,
     security_label: Label,
@@ -45,6 +52,7 @@ impl MoreOptionsPopover {
         on_screenshot: Rc<dyn Fn()>,
         on_print: Rc<dyn Fn()>,
         on_set_permission: SetPermissionCallback,
+        on_toggle_site_adblock: ToggleSiteAdblockCallback,
     ) -> Self {
         let popover = Popover::new();
         popover.set_has_arrow(true);
@@ -239,8 +247,89 @@ impl MoreOptionsPopover {
             });
         }
 
+        let adblock_icon = Image::from_icon_name("security-high-symbolic");
+        adblock_icon.set_pixel_size(16);
+        adblock_icon.set_margin_start(8);
+        adblock_icon.set_margin_end(8);
+        adblock_icon.set_valign(Align::Center);
+        adblock_icon.set_halign(Align::Center);
+
+        let adblock_icon_badge = GtkBox::new(Orientation::Horizontal, 0);
+        adblock_icon_badge.set_size_request(32, 32);
+        adblock_icon_badge.set_halign(Align::Start);
+        adblock_icon_badge.set_valign(Align::Center);
+        adblock_icon_badge.set_hexpand(false);
+        adblock_icon_badge.add_css_class("more-options-row-icon");
+        adblock_icon_badge.append(&adblock_icon);
+
+        let adblock_title = Label::new(Some("Ad Blocking"));
+        adblock_title.set_xalign(0.0);
+        adblock_title.add_css_class("more-options-row-title");
+
+        let adblock_subtitle = Label::new(Some("Unavailable on this page"));
+        adblock_subtitle.set_xalign(0.0);
+        adblock_subtitle.set_ellipsize(pango::EllipsizeMode::End);
+        adblock_subtitle.add_css_class("more-options-row-subtitle");
+
+        let adblock_text = GtkBox::new(Orientation::Vertical, 1);
+        adblock_text.set_hexpand(true);
+        adblock_text.set_halign(Align::Fill);
+        adblock_text.set_valign(Align::Center);
+        adblock_text.append(&adblock_title);
+        adblock_text.append(&adblock_subtitle);
+
+        let adblock_switch = Switch::new();
+        adblock_switch.set_valign(Align::Center);
+        adblock_switch.set_halign(Align::End);
+
+        let adblock_row = GtkBox::new(Orientation::Horizontal, 10);
+        adblock_row.set_halign(Align::Fill);
+        adblock_row.set_hexpand(true);
+        adblock_row.set_valign(Align::Center);
+        adblock_row.add_css_class("more-options-row");
+        adblock_row.set_tooltip_text(Some("Pause or resume ad blocking for this site"));
+        adblock_row.append(&adblock_icon_badge);
+        adblock_row.append(&adblock_text);
+        adblock_row.append(&adblock_switch);
+
+        let current_adblock_host: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        {
+            let sw = adblock_switch.clone();
+            let click = GestureClick::new();
+            click.connect_released(move |_, _, _, _| {
+                if sw.is_sensitive() {
+                    sw.set_active(!sw.is_active());
+                }
+            });
+            adblock_text.add_controller(click);
+        }
+        {
+            let suppress_updates = suppress_updates.clone();
+            let current_adblock_host = current_adblock_host.clone();
+            let adblock_icon = adblock_icon.clone();
+            let adblock_subtitle = adblock_subtitle.clone();
+            adblock_switch.connect_active_notify(move |sw| {
+                if suppress_updates.get() {
+                    return;
+                }
+                let Some(host) = current_adblock_host.borrow().clone() else {
+                    return;
+                };
+                let blocking_on = sw.is_active();
+                if blocking_on {
+                    adblock_icon.set_icon_name(Some("security-high-symbolic"));
+                    adblock_subtitle.set_text(&format!("On for {host}"));
+                } else {
+                    adblock_icon.set_icon_name(Some("security-low-symbolic"));
+                    adblock_subtitle.set_text(&format!("Paused on {host}"));
+                }
+                on_toggle_site_adblock(&host, blocking_on);
+            });
+        }
+
         settings_section.append(&settings_title);
         settings_section.append(&dev_mode_btn);
+        settings_section.append(&adblock_row);
         settings_section.append(&permissions_row_btn);
         main_page.append(&settings_section);
 
@@ -401,6 +490,11 @@ impl MoreOptionsPopover {
             suppress_updates,
             settings_section,
             dev_mode_btn,
+            adblock_row,
+            adblock_icon,
+            adblock_subtitle,
+            adblock_switch,
+            current_adblock_host,
             security_pill,
             security_icon,
             security_label,
@@ -417,6 +511,9 @@ impl MoreOptionsPopover {
         is_bookmarked: bool,
         origin: Option<&str>,
         saved_permissions: &HashMap<PermissionKind, PermissionDecision>,
+        adblock_host: Option<&str>,
+        adblock_global_enabled: bool,
+        adblock_site_enabled: bool,
     ) {
         let anchor_widget = anchor.as_ref();
         if self.popover.parent().as_ref() != Some(anchor_widget) {
@@ -439,7 +536,46 @@ impl MoreOptionsPopover {
         }
         self.update_security(security);
         self.update_permissions(origin, saved_permissions);
+        self.update_adblock(adblock_host, adblock_global_enabled, adblock_site_enabled);
         self.animator.popup();
+    }
+
+    fn update_adblock(&self, host: Option<&str>, global_enabled: bool, site_enabled: bool) {
+        *self.current_adblock_host.borrow_mut() = host.map(|h| h.to_string());
+        self.suppress_updates.set(true);
+        match (host, global_enabled) {
+            (Some(h), true) => {
+                self.adblock_row.set_sensitive(true);
+                self.adblock_switch.set_sensitive(true);
+                self.adblock_switch.set_active(site_enabled);
+                if site_enabled {
+                    self.adblock_icon
+                        .set_icon_name(Some("security-high-symbolic"));
+                    self.adblock_subtitle.set_text(&format!("On for {h}"));
+                } else {
+                    self.adblock_icon
+                        .set_icon_name(Some("security-low-symbolic"));
+                    self.adblock_subtitle.set_text(&format!("Paused on {h}"));
+                }
+            }
+            (Some(_), false) => {
+                self.adblock_row.set_sensitive(false);
+                self.adblock_switch.set_sensitive(false);
+                self.adblock_switch.set_active(false);
+                self.adblock_icon
+                    .set_icon_name(Some("security-low-symbolic"));
+                self.adblock_subtitle.set_text("Disabled globally");
+            }
+            (None, _) => {
+                self.adblock_row.set_sensitive(false);
+                self.adblock_switch.set_sensitive(false);
+                self.adblock_switch.set_active(false);
+                self.adblock_icon
+                    .set_icon_name(Some("security-low-symbolic"));
+                self.adblock_subtitle.set_text("Unavailable on this page");
+            }
+        }
+        self.suppress_updates.set(false);
     }
 
     pub fn unparent(&self) {

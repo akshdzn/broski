@@ -15,6 +15,7 @@ use webkit6::{
     PrintOperation, Settings as WebKitSettings, WebView,
 };
 
+use crate::browser::adblock::AdblockManager;
 use crate::browser::downloads::{
     DownloadManager, default_downloads_dir, suggested_filename_from_url,
 };
@@ -625,6 +626,7 @@ pub type PermissionRequestCallback =
 
 /// Callbacks from a `BrowserTab` to the owning `BrowserWindow`.
 pub struct TabCallbacks {
+    pub adblock: AdblockManager,
     pub on_activate: Rc<dyn Fn(u64)>,
     pub on_close: Rc<dyn Fn(u64)>,
     pub on_state_changed: Rc<dyn Fn(u64)>,
@@ -657,6 +659,7 @@ pub struct BrowserTab {
     scroll_y: Rc<Cell<f64>>,
     pending_scroll: Rc<Cell<Option<(f64, f64)>>>,
     scroll_handler_id: Option<glib::SignalHandlerId>,
+    adblock: AdblockManager,
     on_state_changed: Rc<dyn Fn(u64)>,
     on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
 }
@@ -835,6 +838,7 @@ impl BrowserTab {
             scroll_y,
             pending_scroll,
             scroll_handler_id: None,
+            adblock: callbacks.adblock.clone(),
             on_state_changed: callbacks.on_state_changed.clone(),
             on_find_state_changed: callbacks.on_find_state_changed.clone(),
         }
@@ -862,6 +866,9 @@ impl BrowserTab {
         content_stack.set_visible_child_name("web");
 
         if let Some(ucm) = web_view.user_content_manager() {
+            callbacks
+                .adblock
+                .apply_to_manager(&ucm, web_view.uri().as_deref());
             let sx = scroll_x.clone();
             let sy = scroll_y.clone();
             let handler_id =
@@ -940,10 +947,14 @@ impl BrowserTab {
             });
         }
 
-        // URI updates: notify window so address bar stays synced.
+        // URI updates: keep adblock filter state synced and notify window so address bar stays synced.
         {
             let on_state_changed = callbacks.on_state_changed.clone();
-            web_view.connect_uri_notify(move |_| {
+            let adblock = callbacks.adblock.clone();
+            web_view.connect_uri_notify(move |wv| {
+                if let Some(ucm) = wv.user_content_manager() {
+                    adblock.apply_to_manager(&ucm, wv.uri().as_deref());
+                }
                 on_state_changed(id);
             });
         }
@@ -1036,7 +1047,15 @@ impl BrowserTab {
             let scroll_x = scroll_x.clone();
             let scroll_y = scroll_y.clone();
             let pending_scroll = pending_scroll.clone();
+            let adblock = callbacks.adblock.clone();
             web_view.connect_load_changed(move |wv, event| {
+                if matches!(
+                    event,
+                    LoadEvent::Started | LoadEvent::Redirected | LoadEvent::Committed
+                ) && let Some(ucm) = wv.user_content_manager()
+                {
+                    adblock.apply_to_manager(&ucm, wv.uri().as_deref());
+                }
                 if event == LoadEvent::Committed && pending_scroll.get().is_none() {
                     scroll_x.set(0.0);
                     scroll_y.set(0.0);
@@ -1366,10 +1385,22 @@ impl BrowserTab {
         }
     }
 
+    pub fn sync_adblock(&self) {
+        if let Some(wv) = self.web_view.as_ref()
+            && let Some(ucm) = wv.user_content_manager()
+        {
+            self.adblock
+                .apply_to_manager(&ucm, wv.uri().as_deref());
+        }
+    }
+
     pub fn load_uri(&self, uri: &str) {
         let Some(wv) = self.web_view.as_ref() else {
             return;
         };
+        if let Some(ucm) = wv.user_content_manager() {
+            self.adblock.apply_to_manager(&ucm, Some(uri));
+        }
         self.content_stack.set_visible_child_name("web");
         self.sync_web_header();
         wv.load_uri(uri);

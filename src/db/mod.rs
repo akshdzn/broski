@@ -110,6 +110,11 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_bookmarks_created_at
                 ON bookmarks(created_at DESC, id DESC);
+
+            CREATE TABLE IF NOT EXISTS adblock_allowlist (
+                host       TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
             ",
         )?;
         // Safe idempotent migration for existing databases created before `title` was added.
@@ -293,6 +298,8 @@ impl Database {
                     }
                 }
                 "enable_blur" => settings.enable_blur = value == "true",
+                "enable_adblock" => settings.enable_adblock = value == "true",
+                "enable_itp" => settings.enable_itp = value == "true",
                 "window_width" => {
                     if let Ok(w) = value.parse::<i32>()
                         && w >= 320
@@ -369,6 +376,22 @@ impl Database {
             (
                 "enable_blur",
                 if settings.enable_blur {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            (
+                "enable_adblock",
+                if settings.enable_adblock {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            (
+                "enable_itp",
+                if settings.enable_itp {
                     "true"
                 } else {
                     "false"
@@ -746,6 +769,32 @@ impl Database {
             updated_at: row.get(9)?,
         })
     }
+
+    pub fn load_adblock_allowlist(&self) -> rusqlite::Result<Vec<String>> {
+        let conn = self.conn.borrow();
+        let mut stmt = conn.prepare("SELECT host FROM adblock_allowlist ORDER BY host ASC")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    pub fn set_adblock_site_allowed(&self, host: &str, allowed: bool) -> rusqlite::Result<()> {
+        let conn = self.conn.borrow();
+        if allowed {
+            let now = Self::now_unix_secs();
+            conn.execute(
+                "INSERT INTO adblock_allowlist (host, created_at)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(host) DO UPDATE SET created_at = excluded.created_at",
+                params![host, now],
+            )?;
+        } else {
+            conn.execute(
+                "DELETE FROM adblock_allowlist WHERE host = ?1",
+                params![host],
+            )?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -797,6 +846,8 @@ mod tests {
             memory_saver: true,
             memory_saver_level: 3,
             enable_blur: true,
+            enable_adblock: false,
+            enable_itp: false,
             window_width: 1440,
             window_height: 900,
             window_maximized: true,
@@ -810,6 +861,26 @@ mod tests {
         assert_eq!(after_geom.window_width, 1024);
         assert_eq!(after_geom.window_height, 720);
         assert!(!after_geom.window_maximized);
+    }
+
+    #[test]
+    fn adblock_allowlist_roundtrip() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.load_adblock_allowlist().unwrap().is_empty());
+
+        db.set_adblock_site_allowed("example.com", true).unwrap();
+        db.set_adblock_site_allowed("news.org", true).unwrap();
+        db.set_adblock_site_allowed("example.com", true).unwrap();
+        assert_eq!(
+            db.load_adblock_allowlist().unwrap(),
+            vec!["example.com".to_string(), "news.org".to_string()]
+        );
+
+        db.set_adblock_site_allowed("example.com", false).unwrap();
+        assert_eq!(
+            db.load_adblock_allowlist().unwrap(),
+            vec!["news.org".to_string()]
+        );
     }
 
     #[test]

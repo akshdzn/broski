@@ -14,6 +14,7 @@ use gtk4::{
 use webkit6::prelude::*;
 use webkit6::{NavigationAction, Settings as WebKitSettings, WebView};
 
+use crate::browser::adblock::{AdblockManager, normalize_site_host};
 use crate::browser::autocomplete::{
     MAX_SEARCH_SUGGESTIONS, Suggestion, SuggestionKind, collect_local_suggestions,
     fetch_search_suggestions_sync, should_fetch_remote_suggestions,
@@ -654,6 +655,44 @@ button.more-options-quick-btn:active {
     border-radius: 10px;
     background-color: alpha(@window_fg_color, 0.05);
 }
+.settings-section-title {
+    font-size: 0.78em;
+    font-weight: 600;
+    opacity: 0.65;
+    margin-left: 4px;
+    letter-spacing: 0.03em;
+}
+.settings-group {
+    border-radius: 10px;
+    background-color: alpha(@window_fg_color, 0.045);
+    border: none;
+}
+.settings-group dropdown > button,
+.settings-group dropdown > button.toggle {
+    border: none;
+    box-shadow: none;
+    background-color: alpha(@window_fg_color, 0.06);
+}
+.settings-group dropdown > button:hover,
+.settings-group dropdown > button.toggle:hover {
+    background-color: alpha(@window_fg_color, 0.09);
+}
+.settings-group dropdown > button:active,
+.settings-group dropdown > button:checked,
+.settings-group dropdown > button.toggle:checked {
+    background-color: alpha(@window_fg_color, 0.12);
+}
+.settings-row {
+    padding: 9px 11px;
+}
+.settings-subrow {
+    padding: 0 11px 10px 11px;
+}
+.settings-separator {
+    background-color: alpha(@window_fg_color, 0.05);
+    margin: 0 11px;
+    min-height: 1px;
+}
 .history-list-fade {
     background-image: linear-gradient(to top, @window_bg_color 0%, alpha(@window_bg_color, 0.0) 100%);
     transition: opacity 150ms ease;
@@ -810,6 +849,7 @@ pub struct BrowserWindow {
     db: Database,
     is_private: bool,
     ephemeral_session: Option<webkit6::NetworkSession>,
+    adblock: AdblockManager,
     app_settings: Rc<RefCell<AppSettings>>,
     webkit_settings: WebKitSettings,
     header_bar: HeaderBar,
@@ -854,25 +894,36 @@ pub struct BrowserWindow {
 
 impl BrowserWindow {
     pub fn new(app: &Application, db: Database, initial_settings: AppSettings) -> Self {
-        Self::new_with_mode(app, db, initial_settings, false)
+        let allowlist = db.load_adblock_allowlist().unwrap_or_else(|err| {
+            eprintln!("Failed to load adblock allowlist: {err}");
+            Vec::new()
+        });
+        let adblock = AdblockManager::new(initial_settings.enable_adblock, allowlist);
+        Self::new_with_mode(app, db, initial_settings, adblock, false)
     }
 
-    pub fn new_private(app: &Application, initial_settings: AppSettings) -> Self {
+    pub fn new_private(
+        app: &Application,
+        initial_settings: AppSettings,
+        adblock: AdblockManager,
+    ) -> Self {
         let memory_db =
             Database::open_in_memory().expect("Failed to open in-memory database for private window");
-        Self::new_with_mode(app, memory_db, initial_settings, true)
+        Self::new_with_mode(app, memory_db, initial_settings, adblock, true)
     }
 
     fn new_with_mode(
         app: &Application,
         db: Database,
         initial_settings: AppSettings,
+        adblock: AdblockManager,
         is_private: bool,
     ) -> Self {
         Self::install_css();
         apply_theme(initial_settings.theme);
         let ephemeral_session = if is_private {
             let session = webkit6::NetworkSession::new_ephemeral();
+            session.set_itp_enabled(initial_settings.enable_itp);
             if let Some(dm) = session.website_data_manager() {
                 dm.set_favicons_enabled(false);
             }
@@ -917,9 +968,11 @@ impl BrowserWindow {
 
         if !is_private
             && let Some(session) = webkit6::NetworkSession::default()
-            && let Some(data_manager) = session.website_data_manager()
         {
-            data_manager.set_favicons_enabled(true);
+            session.set_itp_enabled(initial_settings.enable_itp);
+            if let Some(data_manager) = session.website_data_manager() {
+                data_manager.set_favicons_enabled(true);
+            }
         }
 
         // 1. Integrated Titlebar + Top Toolbar (Safari-style)
@@ -1044,6 +1097,8 @@ impl BrowserWindow {
         let toggle_bookmark_cb: ToggleBookmarkCallback = Rc::new(RefCell::new(None));
         let screenshot_cb: ScreenshotCallback = Rc::new(RefCell::new(None));
         let print_cb: PrintCallback = Rc::new(RefCell::new(None));
+        let toggle_site_adblock_cb: Rc<RefCell<Option<Rc<dyn Fn(&str, bool)>>>> =
+            Rc::new(RefCell::new(None));
         let find_query_cb: FindQueryCallback = Rc::new(RefCell::new(None));
         let find_next_cb: FindActionCallback = Rc::new(RefCell::new(None));
         let find_prev_cb: FindActionCallback = Rc::new(RefCell::new(None));
@@ -1103,6 +1158,14 @@ impl BrowserWindow {
                     };
                     if let Err(err) = res {
                         eprintln!("Failed to save site permission: {err}");
+                    }
+                })
+            },
+            {
+                let toggle_site_adblock_cb = toggle_site_adblock_cb.clone();
+                Rc::new(move |host, blocking_on| {
+                    if let Some(cb) = toggle_site_adblock_cb.borrow().as_ref() {
+                        cb(host, blocking_on);
                     }
                 })
             },
@@ -1173,6 +1236,7 @@ impl BrowserWindow {
             download_manager.clone(),
             app_settings.clone(),
             webkit_settings.clone(),
+            adblock.clone(),
             is_private,
             {
                 let open_url_cb = open_url_cb.clone();
@@ -1194,6 +1258,17 @@ impl BrowserWindow {
                 let blur_controller = blur_controller.clone();
                 Rc::new(move |enabled| {
                     blur_controller.set_enabled(enabled);
+                })
+            },
+            {
+                let session_opt = ephemeral_session.clone();
+                Rc::new(move |enabled| {
+                    if let Some(session) = session_opt
+                        .clone()
+                        .or_else(webkit6::NetworkSession::default)
+                    {
+                        session.set_itp_enabled(enabled);
+                    }
                 })
             },
             {
@@ -1458,6 +1533,7 @@ impl BrowserWindow {
             db,
             is_private,
             ephemeral_session,
+            adblock,
             app_settings,
             webkit_settings,
             header_bar,
@@ -1557,6 +1633,30 @@ impl BrowserWindow {
             *open_inspector_cb.borrow_mut() = Some(Rc::new(move || {
                 b.with_active_tab(|t| t.open_inspector());
             }));
+        }
+        {
+            let b = browser.clone();
+            *toggle_site_adblock_cb.borrow_mut() = Some(Rc::new(move |host, blocking_on| {
+                let allowed = !blocking_on;
+                if !b.is_private
+                    && let Err(err) = b.db.set_adblock_site_allowed(host, allowed)
+                {
+                    eprintln!("Failed to save adblock allowlist entry for {host}: {err}");
+                }
+                b.adblock.set_site_allowed(host, allowed);
+                b.with_active_tab(|t| {
+                    t.sync_adblock();
+                    t.reload();
+                });
+            }));
+        }
+        {
+            let b = browser.clone();
+            browser.adblock.connect_filters_changed(move || {
+                for tab in b.tabs.borrow().iter() {
+                    tab.sync_adblock();
+                }
+            });
         }
         {
             let b = browser.clone();
@@ -2163,6 +2263,9 @@ impl BrowserWindow {
                     !current_uri.is_empty() && !current_uri.starts_with("broski://");
                 let is_bookmarked = can_bookmark
                     && b.db.is_bookmarked(&current_uri).unwrap_or(false);
+                let adblock_host = normalize_site_host(Some(&current_uri));
+                let adblock_global_enabled = b.adblock.is_enabled();
+                let adblock_site_enabled = !b.adblock.is_site_allowed(Some(&current_uri));
                 b.more_options_popover.open_for(
                     btn,
                     PositionType::Bottom,
@@ -2171,6 +2274,9 @@ impl BrowserWindow {
                     is_bookmarked,
                     origin.as_deref(),
                     &saved_permissions,
+                    adblock_host.as_deref(),
+                    adblock_global_enabled,
+                    adblock_site_enabled,
                 );
             });
         }
@@ -2511,6 +2617,7 @@ impl BrowserWindow {
 
     fn make_tab_callbacks(&self) -> TabCallbacks {
         TabCallbacks {
+            adblock: self.adblock.clone(),
             on_activate: {
                 let b = self.clone();
                 Rc::new(move |tab_id| b.activate_tab(tab_id))
@@ -2600,7 +2707,7 @@ impl BrowserWindow {
             return;
         };
         let settings = self.app_settings.borrow().clone();
-        let private_win = BrowserWindow::new_private(&app, settings);
+        let private_win = BrowserWindow::new_private(&app, settings, self.adblock.clone());
         private_win.present();
         private_win.open_homepage();
     }

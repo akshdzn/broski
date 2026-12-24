@@ -1,3 +1,4 @@
+pub mod adblock;
 pub mod autocomplete;
 pub mod downloads;
 pub mod favicon;

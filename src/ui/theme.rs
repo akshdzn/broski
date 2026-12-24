@@ -145,6 +145,28 @@ entry {
     background-color: #181818;
     border: 1px solid alpha(white, 0.06);
 }
+.settings-group {
+    background-color: #181818;
+    border: none;
+}
+.settings-group dropdown > button,
+.settings-group dropdown > button.toggle {
+    background-color: #222222;
+    border: none;
+    box-shadow: none;
+}
+.settings-group dropdown > button:hover,
+.settings-group dropdown > button.toggle:hover {
+    background-color: #2a2a2a;
+}
+.settings-group dropdown > button:active,
+.settings-group dropdown > button:checked,
+.settings-group dropdown > button.toggle:checked {
+    background-color: #303030;
+}
+.settings-separator {
+    background-color: alpha(white, 0.05);
+}
 button.destructive-action.history-clear-btn,
 .history-clear-btn {
     background-color: #432022;
@@ -246,6 +268,33 @@ window.private-window .find-bar {
     background-color: #211633;
     border: 1px solid alpha(#c4b5fd, 0.20);
     color: #f3efff;
+}
+
+window.private-window .settings-group {
+    background-color: alpha(#c4b5fd, 0.06);
+    border: none;
+}
+
+window.private-window .settings-group dropdown > button,
+window.private-window .settings-group dropdown > button.toggle {
+    background-color: alpha(#c4b5fd, 0.10);
+    border: none;
+    box-shadow: none;
+}
+
+window.private-window .settings-group dropdown > button:hover,
+window.private-window .settings-group dropdown > button.toggle:hover {
+    background-color: alpha(#c4b5fd, 0.14);
+}
+
+window.private-window .settings-group dropdown > button:active,
+window.private-window .settings-group dropdown > button:checked,
+window.private-window .settings-group dropdown > button.toggle:checked {
+    background-color: alpha(#c4b5fd, 0.18);
+}
+
+window.private-window .settings-separator {
+    background-color: alpha(#c4b5fd, 0.07);
 }
 
 window.private-window .screenshot-toolbar {
