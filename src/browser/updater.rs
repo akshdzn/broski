@@ -15,7 +15,10 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_API_URL: &str = "https://api.github.com/repos/akshdzn/broski/releases/latest";
 const APP_ID: &str = "io.github.akshdzn.broski";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
+const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_DOWNLOAD_ATTEMPTS: u32 = 3;
 const MAX_BUNDLE_BYTES: u64 = 256 * 1024 * 1024;
 const DOWNLOAD_CHUNK_SIZE: usize = 64 * 1024;
 
@@ -327,21 +330,20 @@ impl UpdateManager {
         let mgr = self.clone();
         glib::timeout_add_local(Duration::from_millis(50), move || {
             let mut finished = false;
+            let mut latest_progress: Option<(u64, u64)> = None;
             while let Ok(event) = rx.try_recv() {
                 match event {
                     WorkerEvent::Progress { received, total } => {
-                        mgr.set_status(UpdateStatus::Downloading {
-                            version: version.clone(),
-                            received,
-                            total,
-                        });
+                        latest_progress = Some((received, total));
                     }
                     WorkerEvent::Installing => {
+                        latest_progress = None;
                         mgr.set_status(UpdateStatus::Installing {
                             version: version.clone(),
                         });
                     }
                     WorkerEvent::Installed(bundle_path) => {
+                        latest_progress = None;
                         mgr.inner.busy.set(false);
                         mgr.set_status(UpdateStatus::Installed {
                             version: version.clone(),
@@ -351,12 +353,20 @@ impl UpdateManager {
                         break;
                     }
                     WorkerEvent::Failed(err) => {
+                        latest_progress = None;
                         mgr.inner.busy.set(false);
                         mgr.set_status(UpdateStatus::Error(err));
                         finished = true;
                         break;
                     }
                 }
+            }
+            if let Some((received, total)) = latest_progress {
+                mgr.set_status(UpdateStatus::Downloading {
+                    version: version.clone(),
+                    received,
+                    total,
+                });
             }
             if finished {
                 glib::ControlFlow::Break
@@ -536,6 +546,25 @@ fn select_flatpak_asset(
     }
 }
 
+enum DownloadError {
+    Retryable(String),
+    Fatal(String),
+}
+
+fn verify_downloaded_size(received: u64, expected: u64) -> Result<(), DownloadError> {
+    if received == 0 {
+        return Err(DownloadError::Retryable(
+            "Download returned an empty file".to_string(),
+        ));
+    }
+    if expected > 0 && received != expected {
+        return Err(DownloadError::Retryable(format!(
+            "Download incomplete ({received} of {expected} bytes)"
+        )));
+    }
+    Ok(())
+}
+
 fn download_bundle_sync(
     url: &str,
     dest_path: &Path,
@@ -543,30 +572,72 @@ fn download_bundle_sync(
     tx: &mpsc::Sender<WorkerEvent>,
 ) -> Result<(), String> {
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(RECV_BODY_TIMEOUT))
         .build();
     let agent = config.new_agent();
+    let tmp_path = dest_path.with_extension("flatpak.tmp");
 
+    let mut last_err = String::from("Download failed");
+    for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
+        let _ = fs::remove_file(&tmp_path);
+        match download_bundle_once(&agent, url, &tmp_path, dest_path, expected_size, tx) {
+            Ok(()) => return Ok(()),
+            Err(DownloadError::Fatal(err)) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+            Err(DownloadError::Retryable(err)) => {
+                let _ = fs::remove_file(&tmp_path);
+                last_err = err;
+                if attempt < MAX_DOWNLOAD_ATTEMPTS {
+                    let _ = tx.send(WorkerEvent::Progress {
+                        received: 0,
+                        total: expected_size,
+                    });
+                    std::thread::sleep(Duration::from_secs(u64::from(attempt)));
+                }
+            }
+        }
+    }
+
+    Err(format!(
+        "{last_err} (after {MAX_DOWNLOAD_ATTEMPTS} attempts)"
+    ))
+}
+
+fn download_bundle_once(
+    agent: &ureq::Agent,
+    url: &str,
+    tmp_path: &Path,
+    dest_path: &Path,
+    expected_size: u64,
+    tx: &mpsc::Sender<WorkerEvent>,
+) -> Result<(), DownloadError> {
     let mut response = agent
         .get(url)
+        .header("Accept", "application/octet-stream")
         .header("User-Agent", &format!("Broski/{CURRENT_VERSION}"))
         .call()
-        .map_err(|err| format!("Download failed: {err}"))?;
+        .map_err(|err| DownloadError::Retryable(format!("Download failed: {err}")))?;
 
     let content_len = response
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&len| len > 0)
         .unwrap_or(expected_size);
 
     if content_len > MAX_BUNDLE_BYTES {
-        return Err("Update package exceeds maximum allowed size".to_string());
+        return Err(DownloadError::Fatal(
+            "Update package exceeds maximum allowed size".to_string(),
+        ));
     }
 
-    let tmp_path = dest_path.with_extension("flatpak.tmp");
-    let mut file =
-        fs::File::create(&tmp_path).map_err(|err| format!("Failed to create file: {err}"))?;
+    let mut file = fs::File::create(tmp_path)
+        .map_err(|err| DownloadError::Fatal(format!("Failed to create file: {err}")))?;
 
     let mut reader = response.body_mut().as_reader();
     let mut buf = [0u8; DOWNLOAD_CHUNK_SIZE];
@@ -575,17 +646,18 @@ fn download_bundle_sync(
     loop {
         let n = reader
             .read(&mut buf)
-            .map_err(|err| format!("Download interrupted: {err}"))?;
+            .map_err(|err| DownloadError::Retryable(format!("Download interrupted: {err}")))?;
         if n == 0 {
             break;
         }
         received += n as u64;
         if received > MAX_BUNDLE_BYTES {
-            let _ = fs::remove_file(&tmp_path);
-            return Err("Update package exceeds maximum allowed size".to_string());
+            return Err(DownloadError::Fatal(
+                "Update package exceeds maximum allowed size".to_string(),
+            ));
         }
         file.write_all(&buf[..n])
-            .map_err(|err| format!("Failed to write update file: {err}"))?;
+            .map_err(|err| DownloadError::Fatal(format!("Failed to write update file: {err}")))?;
         let _ = tx.send(WorkerEvent::Progress {
             received,
             total: content_len,
@@ -593,15 +665,78 @@ fn download_bundle_sync(
     }
 
     file.flush()
-        .map_err(|err| format!("Failed to flush update file: {err}"))?;
+        .map_err(|err| DownloadError::Fatal(format!("Failed to flush update file: {err}")))?;
     drop(file);
 
-    fs::rename(&tmp_path, dest_path).map_err(|err| {
-        let _ = fs::remove_file(&tmp_path);
-        format!("Failed to finalize update file: {err}")
-    })?;
+    verify_downloaded_size(received, content_len)?;
+
+    fs::rename(tmp_path, dest_path)
+        .map_err(|err| DownloadError::Fatal(format!("Failed to finalize update file: {err}")))?;
 
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallScope {
+    User,
+    System,
+}
+
+fn parse_flatpak_info_scope(contents: &str) -> Option<InstallScope> {
+    let mut in_instance = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_instance = trimmed == "[Instance]";
+            continue;
+        }
+        if in_instance && let Some(app_path) = trimmed.strip_prefix("app-path=") {
+            if app_path.contains("/.local/share/flatpak/") {
+                return Some(InstallScope::User);
+            }
+            if app_path.starts_with("/var/lib/flatpak/") {
+                return Some(InstallScope::System);
+            }
+        }
+    }
+    None
+}
+
+fn flatpak_command(in_flatpak: bool) -> Command {
+    if in_flatpak {
+        let mut c = Command::new("flatpak-spawn");
+        c.args(["--host", "flatpak"]);
+        c
+    } else {
+        Command::new("flatpak")
+    }
+}
+
+fn detect_install_scope(in_flatpak: bool) -> InstallScope {
+    if in_flatpak
+        && let Ok(contents) = fs::read_to_string("/.flatpak-info")
+        && let Some(scope) = parse_flatpak_info_scope(&contents)
+    {
+        return scope;
+    }
+
+    if flatpak_command(in_flatpak)
+        .args(["info", "--user", APP_ID])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return InstallScope::User;
+    }
+
+    if flatpak_command(in_flatpak)
+        .args(["info", "--system", APP_ID])
+        .output()
+        .is_ok_and(|out| out.status.success())
+    {
+        return InstallScope::System;
+    }
+
+    InstallScope::User
 }
 
 fn install_flatpak_bundle(bundle_path: &Path) -> Result<(), String> {
@@ -610,15 +745,25 @@ fn install_flatpak_bundle(bundle_path: &Path) -> Result<(), String> {
         .ok_or_else(|| "Invalid update file path".to_string())?;
 
     let in_flatpak = std::env::var_os("FLATPAK_ID").is_some();
-    let mut cmd = if in_flatpak {
-        let mut c = Command::new("flatpak-spawn");
-        c.args(["--host", "flatpak"]);
-        c
-    } else {
-        Command::new("flatpak")
-    };
+    let scope = detect_install_scope(in_flatpak);
+    let mut cmd = flatpak_command(in_flatpak);
 
-    cmd.args(["install", "--user", "--noninteractive", "--reinstall", "-y", path_str]);
+    match scope {
+        InstallScope::User => {
+            cmd.args([
+                "install",
+                "--user",
+                "--noninteractive",
+                "--reinstall",
+                "-y",
+                path_str,
+            ]);
+        }
+        InstallScope::System => {
+            // Omit --noninteractive so polkit can prompt graphically for system installs.
+            cmd.args(["install", "--system", "--reinstall", "-y", path_str]);
+        }
+    }
 
     let output = cmd.output().map_err(|err| {
         if in_flatpak {
@@ -705,5 +850,41 @@ mod tests {
         });
         assert_eq!(parse_release_json(&json, "0.1.0", "x86_64").unwrap(), None);
         assert_eq!(parse_release_json(&json, "0.2.0", "x86_64").unwrap(), None);
+    }
+
+    #[test]
+    fn detects_flatpak_scope_from_info() {
+        let system_info = "\
+[Application]
+name=io.github.akshdzn.broski
+[Instance]
+app-path=/var/lib/flatpak/app/io.github.akshdzn.broski/x86_64/master/abc/files
+";
+        assert_eq!(
+            parse_flatpak_info_scope(system_info),
+            Some(InstallScope::System)
+        );
+
+        let user_info = "\
+[Application]
+name=io.github.akshdzn.broski
+[Instance]
+app-path=/home/alice/.local/share/flatpak/app/io.github.akshdzn.broski/x86_64/master/abc/files
+";
+        assert_eq!(
+            parse_flatpak_info_scope(user_info),
+            Some(InstallScope::User)
+        );
+
+        assert_eq!(parse_flatpak_info_scope("[Application]\nname=foo\n"), None);
+    }
+
+    #[test]
+    fn verifies_downloaded_size() {
+        assert!(verify_downloaded_size(100, 100).is_ok());
+        assert!(verify_downloaded_size(100, 0).is_ok());
+        assert!(verify_downloaded_size(0, 100).is_err());
+        assert!(verify_downloaded_size(0, 0).is_err());
+        assert!(verify_downloaded_size(50, 100).is_err());
     }
 }
