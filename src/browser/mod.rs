@@ -1,8 +1,10 @@
 pub mod adblock;
 pub mod autocomplete;
+pub mod default_browser;
 pub mod downloads;
 pub mod favicon;
 pub mod permissions;
 pub mod site_data;
 pub mod tab;
+pub mod updater;
 pub mod url;

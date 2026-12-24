@@ -2,8 +2,8 @@ mod browser;
 mod db;
 mod ui;
 
-use gtk4::glib;
 use gtk4::prelude::*;
+use gtk4::{gio, glib};
 use libadwaita as adw;
 
 use db::Database;
@@ -21,6 +21,24 @@ fn main() -> glib::ExitCode {
     }
 
     let app = adw::Application::builder().application_id(APP_ID).build();
+
+    let set_default_action = gio::SimpleAction::new("set-default-browser", None);
+    {
+        let app_for_action = app.upcast_ref::<gtk4::Application>().clone();
+        set_default_action.connect_activate(move |_, _| {
+            match browser::default_browser::set_as_default_browser() {
+                Ok(()) => {
+                    browser::default_browser::withdraw_default_browser_notification(
+                        &app_for_action,
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Failed to set default browser: {err}");
+                }
+            }
+        });
+    }
+    app.add_action(&set_default_action);
 
     app.set_accels_for_action("win.new-tab", &["<Ctrl>t"]);
     app.set_accels_for_action("win.new-private-tab", &["<Ctrl><Shift>n"]);
@@ -79,9 +97,30 @@ fn main() -> glib::ExitCode {
             ui::icons::install_material_icon_theme(&display);
         }
 
-        let browser = BrowserWindow::new(app.upcast_ref::<gtk4::Application>(), db, settings);
+        let check_updates_on_startup = settings.check_updates_on_startup;
+        let updater = browser::updater::UpdateManager::new();
+        let browser = BrowserWindow::new(
+            app.upcast_ref::<gtk4::Application>(),
+            db,
+            settings,
+            updater.clone(),
+        );
         browser.present();
         browser.open_initial_tabs();
+
+        if check_updates_on_startup {
+            let app_handle = app.upcast_ref::<gtk4::Application>().clone();
+            glib::timeout_add_local_once(std::time::Duration::from_secs(3), move || {
+                updater.check_for_updates(Some(app_handle));
+            });
+        }
+
+        if !browser::default_browser::is_default_browser() {
+            let app_handle = app.upcast_ref::<gtk4::Application>().clone();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(1500), move || {
+                browser::default_browser::send_default_browser_notification(&app_handle);
+            });
+        }
     });
 
     app.run()

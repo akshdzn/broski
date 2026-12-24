@@ -300,6 +300,7 @@ impl Database {
                 "enable_blur" => settings.enable_blur = value == "true",
                 "enable_adblock" => settings.enable_adblock = value == "true",
                 "enable_itp" => settings.enable_itp = value == "true",
+                "check_updates_on_startup" => settings.check_updates_on_startup = value == "true",
                 "window_width" => {
                     if let Ok(w) = value.parse::<i32>()
                         && w >= 320
@@ -392,6 +393,14 @@ impl Database {
             (
                 "enable_itp",
                 if settings.enable_itp {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
+            (
+                "check_updates_on_startup",
+                if settings.check_updates_on_startup {
                     "true"
                 } else {
                     "false"
@@ -848,6 +857,7 @@ mod tests {
             enable_blur: true,
             enable_adblock: false,
             enable_itp: false,
+            check_updates_on_startup: false,
             window_width: 1440,
             window_height: 900,
             window_maximized: true,

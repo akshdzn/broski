@@ -100,6 +100,8 @@ cargo build --release --locked
 
 ### Recently Completed
 
+- [x] Set as default browser
+- [x] In-app updater (testing)
 - [x] Resolve logins (fix popups)
 - [x] Memory saver
 - [x] Adblock
@@ -129,9 +131,7 @@ cargo build --release --locked
 
 ## Roadmap
 
-- [ ] Set as default browser
 - [ ] Custom download manager
-- [ ] In-app updater
 - [ ] Custom start screen
 - [ ] Profiles
 - [ ] Folders

@@ -24,6 +24,7 @@ use crate::browser::permissions::{PermissionDecision, PermissionKind, normalize_
 use crate::browser::tab::{
     BrowserTab, FindState, PageSecurity, TabCallbacks, format_zoom_percent, is_default_zoom,
 };
+use crate::browser::updater::UpdateManager;
 use crate::browser::url::normalize_input;
 use crate::db::Database;
 use crate::db::models::{AppSettings, SessionTab, TabLayoutMode, memory_saver_timeout_secs};
@@ -693,6 +694,53 @@ button.more-options-quick-btn:active {
     margin: 0 11px;
     min-height: 1px;
 }
+.updater-card-body {
+    padding: 18px 14px 16px 14px;
+}
+.updater-logo {
+    border-radius: 14px;
+}
+.updater-title {
+    font-size: 1.05em;
+    font-weight: 700;
+    margin-top: 2px;
+}
+.updater-btn-overlay {
+    border-radius: 8px;
+}
+.updater-check-btn {
+    border-radius: 8px;
+    padding: 6px 14px;
+    font-size: 0.9em;
+    font-weight: 600;
+    background-color: alpha(@window_fg_color, 0.08);
+    background-image: none;
+    border: 1px solid alpha(@window_fg_color, 0.08);
+    box-shadow: none;
+}
+.updater-check-btn:hover {
+    background-color: alpha(@window_fg_color, 0.13);
+}
+.updater-check-btn:active {
+    background-color: alpha(@window_fg_color, 0.18);
+}
+.updater-check-btn.updater-accent-btn {
+    background-color: @accent_bg_color;
+    color: @accent_fg_color;
+    border-color: transparent;
+}
+.updater-check-btn.updater-accent-btn:hover {
+    background-color: shade(@accent_bg_color, 1.08);
+}
+.updater-check-btn.updater-accent-btn:active {
+    background-color: shade(@accent_bg_color, 0.94);
+}
+.updater-check-btn.updater-accent-btn:disabled {
+    opacity: 0.92;
+}
+.updater-btn-progress progress {
+    background-color: alpha(white, 0.85);
+}
 switch {
     min-width: 44px;
     min-height: 22px;
@@ -901,6 +949,7 @@ pub struct BrowserWindow {
     is_private: bool,
     ephemeral_session: Option<webkit6::NetworkSession>,
     adblock: AdblockManager,
+    updater: UpdateManager,
     app_settings: Rc<RefCell<AppSettings>>,
     webkit_settings: WebKitSettings,
     header_bar: HeaderBar,
@@ -944,23 +993,29 @@ pub struct BrowserWindow {
 }
 
 impl BrowserWindow {
-    pub fn new(app: &Application, db: Database, initial_settings: AppSettings) -> Self {
+    pub fn new(
+        app: &Application,
+        db: Database,
+        initial_settings: AppSettings,
+        updater: UpdateManager,
+    ) -> Self {
         let allowlist = db.load_adblock_allowlist().unwrap_or_else(|err| {
             eprintln!("Failed to load adblock allowlist: {err}");
             Vec::new()
         });
         let adblock = AdblockManager::new(initial_settings.enable_adblock, allowlist);
-        Self::new_with_mode(app, db, initial_settings, adblock, false)
+        Self::new_with_mode(app, db, initial_settings, adblock, updater, false)
     }
 
     pub fn new_private(
         app: &Application,
         initial_settings: AppSettings,
         adblock: AdblockManager,
+        updater: UpdateManager,
     ) -> Self {
         let memory_db =
             Database::open_in_memory().expect("Failed to open in-memory database for private window");
-        Self::new_with_mode(app, memory_db, initial_settings, adblock, true)
+        Self::new_with_mode(app, memory_db, initial_settings, adblock, updater, true)
     }
 
     fn new_with_mode(
@@ -968,6 +1023,7 @@ impl BrowserWindow {
         db: Database,
         initial_settings: AppSettings,
         adblock: AdblockManager,
+        updater: UpdateManager,
         is_private: bool,
     ) -> Self {
         Self::install_css();
@@ -1288,6 +1344,8 @@ impl BrowserWindow {
             app_settings.clone(),
             webkit_settings.clone(),
             adblock.clone(),
+            updater.clone(),
+            app.clone(),
             is_private,
             {
                 let open_url_cb = open_url_cb.clone();
@@ -1585,6 +1643,7 @@ impl BrowserWindow {
             is_private,
             ephemeral_session,
             adblock,
+            updater,
             app_settings,
             webkit_settings,
             header_bar,
@@ -2758,7 +2817,8 @@ impl BrowserWindow {
             return;
         };
         let settings = self.app_settings.borrow().clone();
-        let private_win = BrowserWindow::new_private(&app, settings, self.adblock.clone());
+        let private_win =
+            BrowserWindow::new_private(&app, settings, self.adblock.clone(), self.updater.clone());
         private_win.present();
         private_win.open_homepage();
     }

@@ -13,11 +13,13 @@ use gtk4::{
 use webkit6::Settings as WebKitSettings;
 
 use crate::browser::adblock::AdblockManager;
+use crate::browser::default_browser;
 use crate::browser::downloads::{
     DownloadManager, OpenFileOutcome, format_bytes, format_progress_subtitle,
 };
 use crate::browser::favicon;
 use crate::browser::site_data;
+use crate::browser::updater::{CURRENT_VERSION, UpdateManager, UpdateStatus};
 use crate::db::Database;
 use crate::db::models::{
     AppSettings, DownloadEntry, DownloadStatus, HistoryEntry, MEMORY_SAVER_LEVELS, TabLayoutMode,
@@ -107,6 +109,8 @@ impl LibrarySidebar {
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
         adblock: AdblockManager,
+        updater: UpdateManager,
+        app: gtk4::Application,
         is_private: bool,
         on_open_url: Rc<dyn Fn(&str)>,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
@@ -228,6 +232,8 @@ impl LibrarySidebar {
             current_settings,
             webkit_settings,
             adblock,
+            updater,
+            app,
             on_layout_changed,
             on_blur_changed,
             on_itp_changed,
@@ -1497,6 +1503,8 @@ impl LibrarySidebar {
         current_settings: Rc<RefCell<AppSettings>>,
         webkit_settings: WebKitSettings,
         adblock: AdblockManager,
+        updater: UpdateManager,
+        app: gtk4::Application,
         on_layout_changed: Rc<dyn Fn(TabLayoutMode)>,
         on_blur_changed: Rc<dyn Fn(bool)>,
         on_itp_changed: Rc<dyn Fn(bool)>,
@@ -1633,6 +1641,59 @@ impl LibrarySidebar {
         let (session_row, session_switch) =
             make_switch_row("Session Restore", None, snapshot.session_restore, None);
 
+        let default_browser_row = GtkBox::new(Orientation::Horizontal, 10);
+        default_browser_row.add_css_class("settings-row");
+        let db_label_box = GtkBox::new(Orientation::Vertical, 1);
+        db_label_box.set_halign(Align::Start);
+        db_label_box.set_valign(Align::Center);
+        db_label_box.set_hexpand(true);
+        let db_title = Label::new(Some("Default Browser"));
+        db_title.set_halign(Align::Start);
+        let db_subtitle = Label::new(None);
+        db_subtitle.set_halign(Align::Start);
+        db_subtitle.set_wrap(true);
+        db_subtitle.set_xalign(0.0);
+        db_subtitle.add_css_class("dim-label");
+        db_subtitle.add_css_class("caption");
+        db_label_box.append(&db_title);
+        db_label_box.append(&db_subtitle);
+        let db_btn = Button::with_label("Set as Default");
+        db_btn.set_halign(Align::End);
+        db_btn.set_valign(Align::Center);
+        default_browser_row.append(&db_label_box);
+        default_browser_row.append(&db_btn);
+
+        let update_default_browser_ui = {
+            let subtitle = db_subtitle.clone();
+            let btn = db_btn.clone();
+            Rc::new(move |is_default: bool| {
+                if is_default {
+                    subtitle.set_text("Broski is your default browser");
+                    btn.set_label("Default");
+                    btn.set_sensitive(false);
+                } else {
+                    subtitle.set_text("Not set as default browser");
+                    btn.set_label("Set as Default");
+                    btn.set_sensitive(true);
+                }
+            })
+        };
+        update_default_browser_ui(default_browser::is_default_browser());
+        {
+            let update_ui = update_default_browser_ui.clone();
+            let subtitle = db_subtitle.clone();
+            let app_for_db = app.clone();
+            db_btn.connect_clicked(move |_| match default_browser::set_as_default_browser() {
+                Ok(()) => {
+                    default_browser::withdraw_default_browser_notification(&app_for_db);
+                    update_ui(true);
+                }
+                Err(err) => {
+                    subtitle.set_text(&err);
+                }
+            });
+        }
+
         general_card.append(&home_row);
         general_card.append(&make_separator());
         general_card.append(&search_row);
@@ -1640,6 +1701,8 @@ impl LibrarySidebar {
         general_card.append(&suggestions_row);
         general_card.append(&make_separator());
         general_card.append(&session_row);
+        general_card.append(&make_separator());
+        general_card.append(&default_browser_row);
 
         // --- Appearance ---
         let (appearance_section, appearance_card) = make_section("Appearance");
@@ -1803,11 +1866,195 @@ impl LibrarySidebar {
         advanced_card.append(&make_separator());
         advanced_card.append(&dev_row);
 
+        // --- About / Updater ---
+        let updater_card = GtkBox::new(Orientation::Vertical, 0);
+        updater_card.add_css_class("settings-group");
+        updater_card.add_css_class("updater-card");
+
+        let updater_body = GtkBox::new(Orientation::Vertical, 6);
+        updater_body.set_halign(Align::Center);
+        updater_body.set_valign(Align::Center);
+        updater_body.add_css_class("updater-card-body");
+
+        let logo_img = Image::from_icon_name("io.github.akshdzn.broski");
+        logo_img.set_pixel_size(56);
+        logo_img.set_halign(Align::Center);
+        logo_img.add_css_class("updater-logo");
+
+        let app_name_label = Label::new(Some("Broski"));
+        app_name_label.set_halign(Align::Center);
+        app_name_label.add_css_class("updater-title");
+
+        let version_label = Label::new(Some(&format!("v {CURRENT_VERSION}")));
+        version_label.set_halign(Align::Center);
+        version_label.add_css_class("dim-label");
+        version_label.add_css_class("caption");
+
+        let updater_status_label = Label::new(None);
+        updater_status_label.set_halign(Align::Center);
+        updater_status_label.set_justify(gtk4::Justification::Center);
+        updater_status_label.set_wrap(true);
+        updater_status_label.set_max_width_chars(28);
+        updater_status_label.add_css_class("dim-label");
+        updater_status_label.add_css_class("caption");
+        updater_status_label.set_margin_top(2);
+        updater_status_label.set_visible(false);
+
+        let updater_btn_content = GtkBox::new(Orientation::Horizontal, 6);
+        updater_btn_content.set_halign(Align::Center);
+        let updater_btn_icon = Image::from_icon_name("view-refresh-symbolic");
+        updater_btn_icon.set_pixel_size(14);
+        let updater_btn_label = Label::new(Some("Check for Updates"));
+        updater_btn_content.append(&updater_btn_icon);
+        updater_btn_content.append(&updater_btn_label);
+
+        let updater_btn = Button::new();
+        updater_btn.set_child(Some(&updater_btn_content));
+        updater_btn.set_halign(Align::Center);
+        updater_btn.add_css_class("updater-check-btn");
+
+        let updater_btn_progress = ProgressBar::new();
+        updater_btn_progress.set_valign(Align::End);
+        updater_btn_progress.set_halign(Align::Fill);
+        updater_btn_progress.set_hexpand(true);
+        updater_btn_progress.set_can_target(false);
+        updater_btn_progress.set_visible(false);
+        updater_btn_progress.add_css_class("url-progress-bar");
+        updater_btn_progress.add_css_class("updater-btn-progress");
+
+        let updater_btn_overlay = Overlay::new();
+        updater_btn_overlay.set_halign(Align::Center);
+        updater_btn_overlay.set_margin_top(6);
+        updater_btn_overlay.set_overflow(Overflow::Hidden);
+        updater_btn_overlay.add_css_class("updater-btn-overlay");
+        updater_btn_overlay.set_child(Some(&updater_btn));
+        updater_btn_overlay.add_overlay(&updater_btn_progress);
+
+        updater_body.append(&logo_img);
+        updater_body.append(&app_name_label);
+        updater_body.append(&version_label);
+        updater_body.append(&updater_status_label);
+        updater_body.append(&updater_btn_overlay);
+
+        let (check_updates_row, check_updates_switch) = make_switch_row(
+            "Check for Updates",
+            None,
+            snapshot.check_updates_on_startup,
+            Some("Check for new releases on startup and show a notification"),
+        );
+
+        updater_card.append(&updater_body);
+        updater_card.append(&make_separator());
+        updater_card.append(&check_updates_row);
+
+        let render_updater_status = {
+            let status_lbl = updater_status_label.clone();
+            let btn = updater_btn.clone();
+            let btn_icon = updater_btn_icon.clone();
+            let btn_label = updater_btn_label.clone();
+            let btn_progress = updater_btn_progress.clone();
+            Rc::new(move |st: &UpdateStatus| {
+                match st.label() {
+                    Some(text) => {
+                        status_lbl.set_text(&text);
+                        status_lbl.set_visible(true);
+                    }
+                    None => {
+                        status_lbl.set_visible(false);
+                    }
+                }
+
+                btn.remove_css_class("updater-accent-btn");
+                btn_progress.set_visible(false);
+
+                match st {
+                    UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::NoReleases => {
+                        btn.set_sensitive(true);
+                        btn_icon.set_icon_name(Some("view-refresh-symbolic"));
+                        btn_icon.set_visible(true);
+                        btn_label.set_text("Check for Updates");
+                    }
+                    UpdateStatus::Checking => {
+                        btn.set_sensitive(false);
+                        btn_icon.set_icon_name(Some("view-refresh-symbolic"));
+                        btn_icon.set_visible(true);
+                        btn_label.set_text("Checking...");
+                    }
+                    UpdateStatus::UpdateAvailable(_) => {
+                        btn.set_sensitive(true);
+                        btn.add_css_class("updater-accent-btn");
+                        btn_icon.set_icon_name(Some("folder-download-symbolic"));
+                        btn_icon.set_visible(true);
+                        btn_label.set_text("Download and Install Update");
+                    }
+                    UpdateStatus::Downloading {
+                        received, total, ..
+                    } => {
+                        btn.set_sensitive(false);
+                        btn.add_css_class("updater-accent-btn");
+                        btn_icon.set_icon_name(Some("folder-download-symbolic"));
+                        btn_icon.set_visible(true);
+                        if *total > 0 {
+                            let frac = (*received as f64 / *total as f64).clamp(0.0, 1.0);
+                            btn_progress.set_fraction(frac);
+                            btn_label.set_text(&format!("Downloading... {:.0}%", frac * 100.0));
+                        } else {
+                            btn_progress.pulse();
+                            btn_label.set_text("Downloading...");
+                        }
+                        btn_progress.set_visible(true);
+                    }
+                    UpdateStatus::Installing { .. } => {
+                        btn.set_sensitive(false);
+                        btn.add_css_class("updater-accent-btn");
+                        btn_icon.set_visible(false);
+                        btn_label.set_text("Installing...");
+                    }
+                    UpdateStatus::Installed { .. } => {
+                        btn.set_sensitive(false);
+                        btn_icon.set_visible(false);
+                        btn_label.set_text("Restart to Apply");
+                    }
+                    UpdateStatus::Error(_) => {
+                        btn.set_sensitive(true);
+                        btn_icon.set_icon_name(Some("view-refresh-symbolic"));
+                        btn_icon.set_visible(true);
+                        btn_label.set_text("Retry");
+                    }
+                }
+            })
+        };
+
+        render_updater_status(&updater.status());
+        {
+            let render = render_updater_status.clone();
+            updater.connect_status_changed(move |st| {
+                render(st);
+            });
+        }
+        {
+            let updater_for_btn = updater.clone();
+            let app_for_btn = app.clone();
+            updater_btn.connect_clicked(move |_| match updater_for_btn.status() {
+                UpdateStatus::UpdateAvailable(info) => {
+                    updater_for_btn.download_and_install(info);
+                }
+                UpdateStatus::Checking
+                | UpdateStatus::Downloading { .. }
+                | UpdateStatus::Installing { .. }
+                | UpdateStatus::Installed { .. } => {}
+                _ => {
+                    updater_for_btn.check_for_updates(Some(app_for_btn.clone()));
+                }
+            });
+        }
+
         inner.append(&general_section);
         inner.append(&appearance_section);
         inner.append(&privacy_section);
         inner.append(&perf_section);
         inner.append(&advanced_section);
+        inner.append(&updater_card);
 
         let apply_and_save: Rc<dyn Fn()> = {
             let home_dropdown = home_dropdown.clone();
@@ -1823,6 +2070,7 @@ impl LibrarySidebar {
             let blur_switch = blur_switch.clone();
             let adblock_switch = adblock_switch.clone();
             let itp_switch = itp_switch.clone();
+            let check_updates_switch = check_updates_switch.clone();
             let adblock_revealer = adblock_revealer.clone();
             let adblock = adblock.clone();
             let aggression_value = aggression_value.clone();
@@ -1874,6 +2122,7 @@ impl LibrarySidebar {
                     enable_blur,
                     enable_adblock,
                     enable_itp,
+                    check_updates_on_startup: check_updates_switch.is_active(),
                     ..prev
                 };
 
@@ -1951,8 +2200,12 @@ impl LibrarySidebar {
             adblock_switch.connect_active_notify(move |_| apply());
         }
         {
-            let apply = apply_and_save;
+            let apply = apply_and_save.clone();
             itp_switch.connect_active_notify(move |_| apply());
+        }
+        {
+            let apply = apply_and_save;
+            check_updates_switch.connect_active_notify(move |_| apply());
         }
 
         let scrolled = ScrolledWindow::builder()

@@ -15,6 +15,7 @@ finish-args:
   - --device=dri
   - --filesystem=xdg-download
   - --filesystem=xdg-run/pipewire-0:ro
+  - --talk-name=org.freedesktop.Flatpak
 
 build-options:
   append-path: /usr/lib/sdk/rust-stable/bin
