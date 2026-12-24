@@ -1834,6 +1834,7 @@ impl LibrarySidebar {
         memory_saver_scale.set_draw_value(false);
         memory_saver_scale.set_hexpand(true);
         memory_saver_scale.set_value(snapshot.memory_saver_level.min(4) as f64);
+        crate::ui::disable_scale_scroll(&memory_saver_scale);
         for &(step, _, _) in MEMORY_SAVER_LEVELS {
             memory_saver_scale.add_mark(step as f64, gtk4::PositionType::Bottom, None);
         }

@@ -55,6 +55,7 @@ pub fn show_clear_data_dialog(
     scale.set_round_digits(0);
     scale.set_value(1.0);
     scale.set_hexpand(true);
+    crate::ui::disable_scale_scroll(&scale);
     for step in 0..=(ClearRange::MAX_STEP as i32) {
         scale.add_mark(f64::from(step), PositionType::Bottom, None);
     }
