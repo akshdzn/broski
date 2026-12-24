@@ -2,6 +2,10 @@
 name = "broski"
 version = "0.1.0"
 edition = "2024"
+authors = ["Akshay V V"]
+description = "Lightweight Linux browser"
+license = "MIT"
+repository = "https://github.com/akshdzn/broski"
 
 [dependencies]
 gtk4 = { version = "0.11.5", features = ["v4_20"] }

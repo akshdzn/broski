@@ -167,6 +167,20 @@ entry {
 .settings-separator {
     background-color: alpha(white, 0.05);
 }
+switch {
+    background-color: alpha(white, 0.18);
+    box-shadow: inset 0 1px 2px alpha(black, 0.28);
+}
+switch:hover {
+    background-color: alpha(white, 0.24);
+}
+switch:checked {
+    background-color: @accent_bg_color;
+    box-shadow: inset 0 1px 2px alpha(black, 0.18);
+}
+switch:checked:hover {
+    background-color: shade(@accent_bg_color, 1.08);
+}
 button.destructive-action.history-clear-btn,
 .history-clear-btn {
     background-color: #432022;
@@ -295,6 +309,19 @@ window.private-window .settings-group dropdown > button.toggle:checked {
 
 window.private-window .settings-separator {
     background-color: alpha(#c4b5fd, 0.07);
+}
+
+window.private-window switch {
+    background-color: alpha(#c4b5fd, 0.18);
+    box-shadow: inset 0 1px 2px alpha(black, 0.28);
+}
+
+window.private-window switch:hover {
+    background-color: alpha(#c4b5fd, 0.26);
+}
+
+window.private-window switch:checked {
+    background-color: @accent_bg_color;
 }
 
 window.private-window .screenshot-toolbar {

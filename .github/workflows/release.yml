@@ -28,8 +28,8 @@ jobs:
         run: |
           mkdir -p dist
           flatpak-builder --user --force-clean --install-deps-from=flathub \
-            --repo=repo build-dir packaging/flatpak/org.broski.Browser.yml
-          flatpak build-bundle repo dist/broski-linux-x86_64.flatpak org.broski.Browser
+            --repo=repo build-dir packaging/flatpak/io.github.akshdzn.broski.yml
+          flatpak build-bundle repo dist/broski-linux-x86_64.flatpak io.github.akshdzn.broski
           ls -lh dist/broski-linux-x86_64.flatpak
 
       - name: Upload Flatpak artifact

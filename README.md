@@ -1,22 +1,110 @@
+<div align="center">
+
+<img src="broskiIcon.png" alt="broski icon" width="96" />
+
 # broski
-A lightweight linux browser that uses webkit6 to render its webpages and gtk4 for the ui.
-Designed to be invisible and smooth.
-> Currently in heavy developement
 
-## Todo
+A lightweight Linux browser built with WebKitGTK 6 and GTK 4. Designed to be invisible and smooth.
 
-- [x] resolve logins (fix popups)
-- [x] memory saver
-- [ ] Set as default browser
-- [ ] adblock
-- [ ] custom download manager
-- [ ] in app updater
-- [ ] custom start screen
-- [ ] profiles
-- [ ] folders
-- [ ] pinned tabs
+> Currently in heavy development
 
-### Basic Browser Functionality (Complete)
+[Install](#install) · [Uninstall](#uninstall) · [Self-Build](#self-build) · [Features](#features) · [Roadmap](#roadmap)
+
+</div>
+
+---
+
+## Install
+
+Download the latest `broski-linux-x86_64.flatpak` bundle from the [GitHub Releases](https://github.com/akshdzn/broski/releases) page (or from the [Flatpak workflow](https://github.com/akshdzn/broski/actions/workflows/release.yml) artifacts), then install it with Flatpak:
+
+```bash
+flatpak install --user ./broski-linux-x86_64.flatpak
+```
+
+> Make sure the Flathub remote is configured so Flatpak can fetch the GNOME runtime automatically:
+>
+> ```bash
+> flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+> ```
+
+Launch the browser from your app launcher or via the terminal:
+
+```bash
+flatpak run io.github.akshdzn.broski
+```
+
+## Uninstall
+
+To remove the Flatpak installation:
+
+```bash
+flatpak uninstall --user io.github.akshdzn.broski
+```
+
+To also remove saved app data (history, cookies, bookmarks, and settings):
+
+```bash
+flatpak uninstall --user --delete-data io.github.akshdzn.broski
+```
+
+If you built from source with Cargo, remove the cloned repository directory and any binary you copied into your `PATH`.
+
+## Self-Build
+
+First, clone the repository:
+
+```bash
+git clone https://github.com/akshdzn/broski.git
+cd broski
+```
+
+### Prerequisites
+
+- Rust toolchain with **Edition 2024** support
+- **GTK 4** (`>= 4.20`) development headers
+- **libadwaita** development headers
+- **WebKitGTK 6.0** (`>= 2.52`) development headers
+
+<details>
+<summary>Install prerequisites (Debian/Ubuntu, Arch, Fedora)</summary>
+
+**Debian / Ubuntu:**
+
+```bash
+sudo apt install build-essential pkg-config libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev
+```
+
+**Arch Linux:**
+
+```bash
+sudo pacman -S --needed base-devel pkgconf gtk4 libadwaita webkitgtk-6.0
+```
+
+**Fedora:**
+
+```bash
+sudo dnf install gcc pkgconf-pkg-config gtk4-devel libadwaita-devel webkitgtk6.0-devel
+```
+
+</details>
+
+### Compile and Run
+
+```bash
+cargo build --release --locked
+./target/release/broski
+```
+
+## Features
+
+### Recently Completed
+
+- [x] Resolve logins (fix popups)
+- [x] Memory saver
+- [x] Adblock
+
+### Basic Browser Functionality
 
 - [x] Tab management (create, switch, close tabs; horizontal & vertical/compact sidebar layouts)
 - [x] Navigation controls (back, forward, reload/stop, address bar)
@@ -38,3 +126,13 @@ Designed to be invisible and smooth.
 - [x] Site permissions prompts (camera, microphone, geolocation, notifications)
 - [x] Custom context menu actions (open in new tab, copy link, save image, inspect)
 - [x] Bookmarks / favorites (save, quick-access bar or panel)
+
+## Roadmap
+
+- [ ] Set as default browser
+- [ ] Custom download manager
+- [ ] In-app updater
+- [ ] Custom start screen
+- [ ] Profiles
+- [ ] Folders
+- [ ] Pinned tabs

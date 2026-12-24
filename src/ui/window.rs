@@ -693,6 +693,57 @@ button.more-options-quick-btn:active {
     margin: 0 11px;
     min-height: 1px;
 }
+switch {
+    min-width: 44px;
+    min-height: 22px;
+    padding: 0;
+    border: none;
+    border-radius: 9999px;
+    background-color: alpha(@window_fg_color, 0.16);
+    background-image: none;
+    box-shadow: inset 0 1px 2px alpha(black, 0.10);
+    color: transparent;
+    transition: background-color 180ms ease, box-shadow 180ms ease;
+}
+switch:hover {
+    background-color: alpha(@window_fg_color, 0.22);
+}
+switch:checked {
+    background-color: @accent_bg_color;
+    box-shadow: inset 0 1px 2px alpha(black, 0.12);
+}
+switch:checked:hover {
+    background-color: shade(@accent_bg_color, 1.06);
+}
+switch:disabled {
+    opacity: 0.45;
+}
+switch:focus-visible {
+    outline: 2px solid alpha(@accent_bg_color, 0.6);
+    outline-offset: 2px;
+}
+switch > slider {
+    min-width: 20px;
+    min-height: 18px;
+    margin: 2px -4px 2px 2px;
+    padding: 0;
+    border: none;
+    border-radius: 9999px;
+    background-color: #ffffff;
+    background-image: none;
+    box-shadow: 0 1px 3px alpha(black, 0.24), 0 0 0 0.5px alpha(black, 0.06);
+    transition: all 180ms cubic-bezier(0.25, 0.8, 0.25, 1);
+}
+switch:checked > slider {
+    margin: 2px 2px 2px -4px;
+}
+switch:active > slider {
+    background-color: #f4f4f6;
+    box-shadow: 0 1px 2px alpha(black, 0.20), 0 0 0 0.5px alpha(black, 0.06);
+}
+switch:disabled > slider {
+    box-shadow: 0 1px 2px alpha(black, 0.14);
+}
 .history-list-fade {
     background-image: linear-gradient(to top, @window_bg_color 0%, alpha(@window_bg_color, 0.0) 100%);
     transition: opacity 150ms ease;

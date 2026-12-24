@@ -10,7 +10,7 @@ use db::Database;
 use db::models::AppSettings;
 use ui::window::BrowserWindow;
 
-const APP_ID: &str = "org.broski.Browser";
+const APP_ID: &str = "io.github.akshdzn.broski";
 
 fn main() -> glib::ExitCode {
     // Ignore host GTK_THEME overrides so libadwaita always renders identically

@@ -2,8 +2,8 @@
 Name=broski
 Comment=Lightweight Linux browser
 Exec=broski %U
-Icon=org.broski.Browser
+Icon=io.github.akshdzn.broski
 Type=Application
 Categories=Network;WebBrowser;
-StartupWMClass=org.broski.Browser
+StartupWMClass=io.github.akshdzn.broski
 Terminal=false
