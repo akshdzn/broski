@@ -1080,6 +1080,22 @@ impl BrowserWindow {
             if let Some(data_manager) = session.website_data_manager() {
                 data_manager.set_favicons_enabled(true);
             }
+            if let Some(cookie_manager) = session.cookie_manager() {
+                let data_dir = glib::user_data_dir().join("broski");
+                if let Err(err) = std::fs::create_dir_all(&data_dir) {
+                    eprintln!(
+                        "Failed to create cookie storage directory {}: {err}",
+                        data_dir.display()
+                    );
+                }
+                let cookie_file = data_dir.join("cookies.sqlite");
+                if let Some(cookie_path) = cookie_file.to_str() {
+                    cookie_manager.set_persistent_storage(
+                        cookie_path,
+                        webkit6::CookiePersistentStorage::Sqlite,
+                    );
+                }
+            }
         }
 
         // 1. Integrated Titlebar + Top Toolbar (Safari-style)
