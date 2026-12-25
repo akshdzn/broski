@@ -582,7 +582,7 @@ impl LibrarySidebar {
             .child(&list_box)
             .build();
 
-        list_stack.add_named(&scrolled, Some("list"));
+        list_stack.add_named(&wrap_with_bottom_fade(&scrolled), Some("list"));
         list_stack.add_named(&empty_box, Some("empty"));
         list_stack.set_visible_child_name("empty");
         root.append(&list_stack);
@@ -828,7 +828,7 @@ impl LibrarySidebar {
             .vexpand(true)
             .child(&list_box)
             .build();
-        root.append(&scrolled);
+        root.append(&wrap_with_bottom_fade(&scrolled));
 
         let pulse_bars: Rc<RefCell<Vec<ProgressBar>>> = Rc::new(RefCell::new(Vec::new()));
         let pulse_timer_active = Rc::new(Cell::new(false));
@@ -1496,34 +1496,8 @@ impl LibrarySidebar {
             .child(&list_view)
             .build();
 
-        let fade = GtkBox::new(Orientation::Vertical, 0);
-        fade.set_valign(Align::End);
-        fade.set_halign(Align::Fill);
-        fade.set_height_request(67);
-        fade.set_can_target(false);
-        fade.add_css_class("history-list-fade");
-
-        let list_overlay = Overlay::new();
-        list_overlay.set_vexpand(true);
-        list_overlay.set_child(Some(&scrolled));
-        list_overlay.add_overlay(&fade);
+        let list_overlay = wrap_with_bottom_fade(&scrolled);
         root.append(&list_overlay);
-
-        {
-            let vadj = scrolled.vadjustment();
-            let update_fade = {
-                let fade = fade.clone();
-                move |adj: &gtk4::Adjustment| {
-                    let remaining = (adj.upper() - adj.page_size() - adj.value()).max(0.0);
-                    let opacity = (remaining / 48.0).clamp(0.0, 1.0);
-                    fade.set_opacity(opacity);
-                }
-            };
-            update_fade(&vadj);
-            let update_val = update_fade.clone();
-            vadj.connect_value_changed(move |adj| update_val(adj));
-            vadj.connect_changed(move |adj| update_fade(adj));
-        }
 
         let populate = {
             let db = db.clone();
@@ -2219,7 +2193,7 @@ impl LibrarySidebar {
 
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.set_vexpand(true);
-        root.append(&scrolled);
+        root.append(&wrap_with_bottom_fade(&scrolled));
         root
     }
 }
@@ -2273,6 +2247,36 @@ fn format_history_date(unix_secs: i64) -> (String, String) {
         .map(|s| s.to_string())
         .unwrap_or_else(|_| key.clone());
     (key, label)
+}
+
+fn wrap_with_bottom_fade(scrolled: &ScrolledWindow) -> Overlay {
+    let fade = GtkBox::new(Orientation::Vertical, 0);
+    fade.set_valign(Align::End);
+    fade.set_halign(Align::Fill);
+    fade.set_height_request(67);
+    fade.set_can_target(false);
+    fade.add_css_class("history-list-fade");
+
+    let list_overlay = Overlay::new();
+    list_overlay.set_vexpand(true);
+    list_overlay.set_child(Some(scrolled));
+    list_overlay.add_overlay(&fade);
+
+    let vadj = scrolled.vadjustment();
+    let update_fade = {
+        let fade = fade.clone();
+        move |adj: &gtk4::Adjustment| {
+            let remaining = (adj.upper() - adj.page_size() - adj.value()).max(0.0);
+            let opacity = (remaining / 48.0).clamp(0.0, 1.0);
+            fade.set_opacity(opacity);
+        }
+    };
+    update_fade(&vadj);
+    let update_val = update_fade.clone();
+    vadj.connect_value_changed(move |adj| update_val(adj));
+    vadj.connect_changed(move |adj| update_fade(adj));
+
+    list_overlay
 }
 
 fn build_history_timeline_items(entries: Vec<HistoryEntry>) -> Vec<HistoryTimelineItem> {
