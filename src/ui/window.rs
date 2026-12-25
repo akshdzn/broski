@@ -705,9 +705,6 @@ button.more-options-quick-btn:active {
     font-weight: 700;
     margin-top: 2px;
 }
-.updater-btn-overlay {
-    border-radius: 8px;
-}
 .updater-check-btn {
     border-radius: 8px;
     padding: 6px 14px;
@@ -737,9 +734,6 @@ button.more-options-quick-btn:active {
 }
 .updater-check-btn.updater-accent-btn:disabled {
     opacity: 0.92;
-}
-.updater-btn-progress progress {
-    background-color: alpha(white, 0.85);
 }
 switch {
     min-width: 44px;
