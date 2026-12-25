@@ -660,6 +660,7 @@ pub struct BrowserTab {
     pending_scroll: Rc<Cell<Option<(f64, f64)>>>,
     scroll_handler_id: Option<glib::SignalHandlerId>,
     adblock: AdblockManager,
+    adblock_applied: Rc<Cell<Option<u64>>>,
     on_state_changed: Rc<dyn Fn(u64)>,
     on_find_state_changed: Rc<dyn Fn(u64, FindState)>,
 }
@@ -839,6 +840,7 @@ impl BrowserTab {
             pending_scroll,
             scroll_handler_id: None,
             adblock: callbacks.adblock.clone(),
+            adblock_applied: Rc::new(Cell::new(None)),
             on_state_changed: callbacks.on_state_changed.clone(),
             on_find_state_changed: callbacks.on_find_state_changed.clone(),
         }
@@ -865,10 +867,15 @@ impl BrowserTab {
         content_stack.add_named(&web_view, Some("web"));
         content_stack.set_visible_child_name("web");
 
+        self.adblock_applied.set(None);
+        let adblock_applied = self.adblock_applied.clone();
+
         if let Some(ucm) = web_view.user_content_manager() {
-            callbacks
-                .adblock
-                .apply_to_manager(&ucm, web_view.uri().as_deref());
+            callbacks.adblock.apply_to_manager(
+                &ucm,
+                web_view.uri().as_deref(),
+                &adblock_applied,
+            );
             let sx = scroll_x.clone();
             let sy = scroll_y.clone();
             let handler_id =
@@ -951,9 +958,10 @@ impl BrowserTab {
         {
             let on_state_changed = callbacks.on_state_changed.clone();
             let adblock = callbacks.adblock.clone();
+            let adblock_applied = adblock_applied.clone();
             web_view.connect_uri_notify(move |wv| {
                 if let Some(ucm) = wv.user_content_manager() {
-                    adblock.apply_to_manager(&ucm, wv.uri().as_deref());
+                    adblock.apply_to_manager(&ucm, wv.uri().as_deref(), &adblock_applied);
                 }
                 on_state_changed(id);
             });
@@ -1048,13 +1056,14 @@ impl BrowserTab {
             let scroll_y = scroll_y.clone();
             let pending_scroll = pending_scroll.clone();
             let adblock = callbacks.adblock.clone();
+            let adblock_applied = adblock_applied.clone();
             web_view.connect_load_changed(move |wv, event| {
                 if matches!(
                     event,
                     LoadEvent::Started | LoadEvent::Redirected | LoadEvent::Committed
                 ) && let Some(ucm) = wv.user_content_manager()
                 {
-                    adblock.apply_to_manager(&ucm, wv.uri().as_deref());
+                    adblock.apply_to_manager(&ucm, wv.uri().as_deref(), &adblock_applied);
                 }
                 if event == LoadEvent::Committed && pending_scroll.get().is_none() {
                     scroll_x.set(0.0);
@@ -1390,7 +1399,7 @@ impl BrowserTab {
             && let Some(ucm) = wv.user_content_manager()
         {
             self.adblock
-                .apply_to_manager(&ucm, wv.uri().as_deref());
+                .apply_to_manager(&ucm, wv.uri().as_deref(), &self.adblock_applied);
         }
     }
 
@@ -1399,7 +1408,8 @@ impl BrowserTab {
             return;
         };
         if let Some(ucm) = wv.user_content_manager() {
-            self.adblock.apply_to_manager(&ucm, Some(uri));
+            self.adblock
+                .apply_to_manager(&ucm, Some(uri), &self.adblock_applied);
         }
         self.content_stack.set_visible_child_name("web");
         self.sync_web_header();

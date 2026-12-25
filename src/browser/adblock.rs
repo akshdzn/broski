@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc;
 use std::time::{Duration, SystemTime};
 
 use gtk4::{gio, glib};
@@ -22,28 +23,42 @@ pub const FILTER_LISTS: &[(&str, &str)] = &[
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_FILTER_BYTES: usize = 32 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(45);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const RECV_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
+const RECV_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Live status of the adblock filter store and background updater.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdblockStatus {
     Disabled,
     Idle { loaded_count: usize },
-    Updating,
+    Updating(String),
     Error(String),
 }
 
 impl AdblockStatus {
+    pub fn is_updating(&self) -> bool {
+        matches!(self, Self::Updating(_))
+    }
+
     pub fn label(&self) -> String {
         match self {
             Self::Disabled => "Ad blocking is turned off".to_string(),
             Self::Idle { loaded_count: 0 } => "No filters loaded yet".to_string(),
             Self::Idle { loaded_count: 1 } => "Filters ready (1 list)".to_string(),
             Self::Idle { loaded_count } => format!("Filters ready ({loaded_count} lists)"),
-            Self::Updating => "Updating filter lists...".to_string(),
+            Self::Updating(detail) => detail.clone(),
             Self::Error(msg) => format!("Update failed: {msg}"),
         }
     }
+}
+
+enum UpdateEvent {
+    Progress(String),
+    Finished {
+        downloaded: Vec<(String, PathBuf)>,
+        first_error: Option<String>,
+    },
 }
 
 type FiltersChangedCallback = Rc<dyn Fn()>;
@@ -53,6 +68,7 @@ struct Inner {
     raw_dir: PathBuf,
     store: UserContentFilterStore,
     compiled_filters: RefCell<Vec<(String, UserContentFilter)>>,
+    generation: Cell<u64>,
     enabled: Cell<bool>,
     allowlist: RefCell<HashSet<String>>,
     updating: Cell<bool>,
@@ -96,6 +112,7 @@ impl AdblockManager {
                 raw_dir,
                 store,
                 compiled_filters: RefCell::new(Vec::new()),
+                generation: Cell::new(0),
                 enabled: Cell::new(initial_enabled),
                 allowlist: RefCell::new(initial_allowlist.into_iter().collect()),
                 updating: Cell::new(false),
@@ -181,22 +198,40 @@ impl AdblockManager {
     }
 
     /// Applies the appropriate compiled filters (or clears them) on a tab's `UserContentManager`.
+    /// Uses `applied_gen` to avoid tearing down and re-adding large compiled rule lists on every
+    /// navigation event when the desired state is already attached.
     /// Returns whether filters are now attached to `manager`.
-    pub fn apply_to_manager(&self, manager: &UserContentManager, uri: Option<&str>) -> bool {
+    pub fn apply_to_manager(
+        &self,
+        manager: &UserContentManager,
+        uri: Option<&str>,
+        applied_gen: &Cell<Option<u64>>,
+    ) -> bool {
         let should_block = self.should_block_url(uri);
         if !should_block {
-            manager.remove_all_filters();
+            if applied_gen.get().is_some() {
+                manager.remove_all_filters();
+                applied_gen.set(None);
+            }
             return false;
         }
         let filters = self.inner.compiled_filters.borrow();
         if filters.is_empty() {
-            manager.remove_all_filters();
+            if applied_gen.get().is_some() {
+                manager.remove_all_filters();
+                applied_gen.set(None);
+            }
             return false;
+        }
+        let current_gen = self.inner.generation.get();
+        if applied_gen.get() == Some(current_gen) {
+            return true;
         }
         manager.remove_all_filters();
         for (_, filter) in filters.iter() {
             manager.add_filter(filter);
         }
+        applied_gen.set(Some(current_gen));
         true
     }
 
@@ -240,16 +275,21 @@ impl AdblockManager {
             self.inner
                 .store
                 .load(id, gio::Cancellable::NONE, move |res| {
-                    if let Ok(filter) = res {
-                        mgr.upsert_compiled_filter(id_owned, filter);
-                        if mgr.inner.enabled.get() {
-                            let count = mgr.inner.compiled_filters.borrow().len();
-                            if !mgr.inner.updating.get() {
-                                mgr.set_status(AdblockStatus::Idle {
-                                    loaded_count: count,
-                                });
+                    match res {
+                        Ok(filter) => {
+                            mgr.upsert_compiled_filter(id_owned, filter);
+                            if mgr.inner.enabled.get() {
+                                let count = mgr.inner.compiled_filters.borrow().len();
+                                if !mgr.inner.updating.get() {
+                                    mgr.set_status(AdblockStatus::Idle {
+                                        loaded_count: count,
+                                    });
+                                }
+                                mgr.notify_filters_changed();
                             }
-                            mgr.notify_filters_changed();
+                        }
+                        Err(err) => {
+                            eprintln!("Failed to load cached adblock filter {id_owned}: {err}");
                         }
                     }
                     let left = remaining.get().saturating_sub(1);
@@ -268,6 +308,9 @@ impl AdblockManager {
         } else {
             filters.push((id, filter));
         }
+        self.inner
+            .generation
+            .set(self.inner.generation.get().wrapping_add(1).max(1));
     }
 
     fn start_update(&self, force: bool) {
@@ -314,69 +357,111 @@ impl AdblockManager {
         }
 
         self.inner.updating.set(true);
-        self.set_status(AdblockStatus::Updating);
+        let total = to_fetch.len();
+        self.set_status(AdblockStatus::Updating(format!(
+            "Downloading filter list 1/{total}..."
+        )));
 
-        let mgr = self.clone();
-        glib::MainContext::default().spawn_local(async move {
-            let fetch_result = gio::spawn_blocking(move || {
-                let mut downloaded: Vec<(String, PathBuf)> = Vec::new();
-                let mut first_error: Option<String> = None;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut downloaded: Vec<(String, PathBuf)> = Vec::new();
+            let mut first_error: Option<String> = None;
 
-                for (id, url, dest_path) in to_fetch {
-                    match download_and_store_json(&url, &dest_path) {
-                        Ok(_rule_count) => {
-                            downloaded.push((id, dest_path));
-                        }
-                        Err(err) => {
-                            eprintln!("Adblock download failed for {id} ({url}): {err}");
-                            if first_error.is_none() {
-                                first_error = Some(err);
-                            }
+            for (idx, (id, url, dest_path)) in to_fetch.into_iter().enumerate() {
+                let _ = tx.send(UpdateEvent::Progress(format!(
+                    "Downloading filter list {}/{total}...",
+                    idx + 1
+                )));
+                match download_and_store_json(&url, &dest_path) {
+                    Ok(_rule_count) => {
+                        downloaded.push((id, dest_path));
+                    }
+                    Err(err) => {
+                        eprintln!("Adblock download failed for {id} ({url}): {err}");
+                        if first_error.is_none() {
+                            first_error = Some(err);
                         }
                     }
                 }
-                (downloaded, first_error)
-            })
-            .await;
+            }
+            let _ = tx.send(UpdateEvent::Finished {
+                downloaded,
+                first_error,
+            });
+        });
 
-            let (downloaded, first_error) = match fetch_result {
-                Ok(pair) => pair,
-                Err(_) => (Vec::new(), Some("Download task panicked".to_string())),
-            };
-
-            if downloaded.is_empty() {
-                mgr.inner.updating.set(false);
-                if let Some(err) = first_error {
-                    mgr.set_status(AdblockStatus::Error(err));
-                } else {
-                    let count = mgr.inner.compiled_filters.borrow().len();
-                    mgr.set_status(if mgr.inner.enabled.get() {
-                        AdblockStatus::Idle {
-                            loaded_count: count,
+        let mgr = self.clone();
+        glib::timeout_add_local(Duration::from_millis(100), move || loop {
+            match rx.try_recv() {
+                Ok(UpdateEvent::Progress(msg)) => {
+                    if mgr.inner.enabled.get() && mgr.inner.updating.get() {
+                        mgr.set_status(AdblockStatus::Updating(msg));
+                    }
+                }
+                Ok(UpdateEvent::Finished {
+                    downloaded,
+                    first_error,
+                }) => {
+                    if downloaded.is_empty() {
+                        mgr.inner.updating.set(false);
+                        if let Some(err) = first_error {
+                            mgr.set_status(AdblockStatus::Error(err));
+                        } else {
+                            let count = mgr.inner.compiled_filters.borrow().len();
+                            mgr.set_status(if mgr.inner.enabled.get() {
+                                AdblockStatus::Idle {
+                                    loaded_count: count,
+                                }
+                            } else {
+                                AdblockStatus::Disabled
+                            });
                         }
                     } else {
-                        AdblockStatus::Disabled
-                    });
+                        mgr.compile_raw_files_with_error(downloaded, first_error);
+                    }
+                    return glib::ControlFlow::Break;
                 }
-                return;
+                Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    mgr.inner.updating.set(false);
+                    if mgr.inner.enabled.get() {
+                        mgr.set_status(AdblockStatus::Error(
+                            "Filter update interrupted".to_string(),
+                        ));
+                    } else {
+                        mgr.set_status(AdblockStatus::Disabled);
+                    }
+                    return glib::ControlFlow::Break;
+                }
             }
-
-            mgr.compile_raw_files(downloaded);
         });
     }
 
     fn compile_raw_files(&self, files: Vec<(String, PathBuf)>) {
-        self.inner.updating.set(true);
-        self.set_status(AdblockStatus::Updating);
+        self.compile_raw_files_with_error(files, None);
+    }
 
-        let remaining = Rc::new(Cell::new(files.len()));
-        let first_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    fn compile_raw_files_with_error(
+        &self,
+        files: Vec<(String, PathBuf)>,
+        prior_error: Option<String>,
+    ) {
+        self.inner.updating.set(true);
+        let total = files.len();
+        self.set_status(AdblockStatus::Updating(format!(
+            "Compiling filter lists (0/{total})..."
+        )));
+
+        let remaining = Rc::new(Cell::new(total));
+        let completed = Rc::new(Cell::new(0usize));
+        let first_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(prior_error));
 
         for (id, path) in files {
             let gfile = gio::File::for_path(&path);
             let mgr = self.clone();
             let id_owned = id.clone();
             let remaining = remaining.clone();
+            let completed = completed.clone();
             let first_error = first_error.clone();
 
             self.inner
@@ -395,25 +480,37 @@ impl AdblockManager {
                         }
                     }
 
+                    let done = completed.get() + 1;
+                    completed.set(done);
                     let left = remaining.get().saturating_sub(1);
                     remaining.set(left);
-                    if left == 0 {
-                        mgr.inner.updating.set(false);
-                        let count = mgr.inner.compiled_filters.borrow().len();
+                    if left > 0 {
                         if mgr.inner.enabled.get() {
-                            mgr.notify_filters_changed();
-                            if let Some(err) = first_error.borrow().clone()
-                                && count == 0
-                            {
-                                mgr.set_status(AdblockStatus::Error(err));
-                            } else {
-                                mgr.set_status(AdblockStatus::Idle {
-                                    loaded_count: count,
-                                });
-                            }
-                        } else {
-                            mgr.set_status(AdblockStatus::Disabled);
+                            mgr.set_status(AdblockStatus::Updating(format!(
+                                "Compiling filter lists ({done}/{total})..."
+                            )));
                         }
+                        return;
+                    }
+
+                    mgr.inner.updating.set(false);
+                    let count = mgr.inner.compiled_filters.borrow().len();
+                    if mgr.inner.enabled.get() {
+                        mgr.notify_filters_changed();
+                        if let Some(err) = first_error.borrow().clone() {
+                            let msg = if count > 0 {
+                                format!("{err} ({count} active)")
+                            } else {
+                                err
+                            };
+                            mgr.set_status(AdblockStatus::Error(msg));
+                        } else {
+                            mgr.set_status(AdblockStatus::Idle {
+                                loaded_count: count,
+                            });
+                        }
+                    } else {
+                        mgr.set_status(AdblockStatus::Disabled);
                     }
                 });
         }
@@ -482,7 +579,9 @@ pub fn validate_filter_json(bytes: &[u8]) -> Result<usize, String> {
 
 fn download_and_store_json(url: &str, dest_path: &Path) -> Result<usize, String> {
     let config = ureq::Agent::config_builder()
-        .timeout_global(Some(DOWNLOAD_TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
+        .timeout_recv_body(Some(RECV_BODY_TIMEOUT))
         .build();
     let agent = config.new_agent();
 

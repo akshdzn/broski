@@ -1849,7 +1849,8 @@ impl LibrarySidebar {
 
         let adblock_box = GtkBox::new(Orientation::Horizontal, 8);
         adblock_box.add_css_class("settings-subrow");
-        let adblock_status_label = Label::new(Some(&adblock.status().label()));
+        let initial_adblock_status = adblock.status();
+        let adblock_status_label = Label::new(Some(&initial_adblock_status.label()));
         adblock_status_label.set_halign(Align::Start);
         adblock_status_label.set_hexpand(true);
         adblock_status_label.set_ellipsize(pango::EllipsizeMode::End);
@@ -1858,6 +1859,7 @@ impl LibrarySidebar {
         let adblock_update_btn = Button::with_label("Update Lists");
         adblock_update_btn.set_valign(Align::Center);
         adblock_update_btn.set_halign(Align::End);
+        adblock_update_btn.set_sensitive(!initial_adblock_status.is_updating());
         adblock_box.append(&adblock_status_label);
         adblock_box.append(&adblock_update_btn);
 
@@ -1872,10 +1874,7 @@ impl LibrarySidebar {
             let update_btn = adblock_update_btn.clone();
             adblock.connect_status_changed(move |st| {
                 status_lbl.set_text(&st.label());
-                update_btn.set_sensitive(!matches!(
-                    st,
-                    crate::browser::adblock::AdblockStatus::Updating
-                ));
+                update_btn.set_sensitive(!st.is_updating());
             });
         }
         {
