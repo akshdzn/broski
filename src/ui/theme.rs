@@ -274,8 +274,13 @@ window.private-window .library-rail-btn:hover {
 
 window.private-window .browser-tab.active-tab,
 window.private-window .browser-tab.vertical-tab.active-tab,
-window.private-window .library-rail-btn.active {
+window.private-window .library-rail-indicator {
     background-color: alpha(#c4b5fd, 0.18);
+}
+
+window.private-window .library-rail-btn.active,
+window.private-window .library-rail-btn.active:hover {
+    background-color: transparent;
 }
 
 window.private-window .find-bar {

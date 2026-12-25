@@ -115,7 +115,6 @@ headerbar {
 }
 .library-rail {
     background-color: @window_bg_color;
-    border-right: 1px solid alpha(@window_fg_color, 0.08);
     padding: 8px 6px;
 }
 .library-rail-btn {
@@ -131,9 +130,16 @@ headerbar {
     background-color: alpha(@window_fg_color, 0.08);
     opacity: 0.95;
 }
-.library-rail-btn.active {
+.library-rail-indicator {
+    border-radius: 10px;
     background-color: alpha(@window_fg_color, 0.14);
+}
+.library-rail-btn.active {
+    background-color: transparent;
     opacity: 1.0;
+}
+.library-rail-btn.active:hover {
+    background-color: transparent;
 }
 .library-rail-label {
     font-size: 0.74em;
@@ -936,6 +942,32 @@ type PrintCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 type FindQueryCallback = Rc<RefCell<Option<Rc<dyn Fn(&str)>>>>;
 type FindActionCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
+/// Enables or disables a named WebKitGTK runtime feature flag.
+fn set_webkit_feature_enabled(settings: &WebKitSettings, identifier: &str, enabled: bool) {
+    let Some(features) = WebKitSettings::all_features() else {
+        return;
+    };
+    for idx in 0..features.length() {
+        if let Some(feature) = features.get(idx)
+            && feature.identifier().as_deref() == Some(identifier)
+        {
+            settings.set_feature_enabled(&feature, enabled);
+            return;
+        }
+    }
+}
+
+/// Applies hardware-acceleration and 3D/WebGL performance settings to `WebKitSettings`.
+pub fn apply_webkit_graphics_settings(settings: &WebKitSettings) {
+    settings.set_hardware_acceleration_policy(webkit6::HardwareAccelerationPolicy::Always);
+    settings.set_enable_webgl(true);
+    settings.set_enable_smooth_scrolling(true);
+    set_webkit_feature_enabled(settings, "ForceWebGLUsesLowPower", false);
+    set_webkit_feature_enabled(settings, "AllowWebGLInWorkers", true);
+    set_webkit_feature_enabled(settings, "ForceCompositingMode", true);
+    set_webkit_feature_enabled(settings, "AcceleratedCompositingForFixedPosition", true);
+}
+
 #[derive(Clone)]
 pub struct BrowserWindow {
     window: ApplicationWindow,
@@ -1066,6 +1098,7 @@ impl BrowserWindow {
         webkit_settings.set_enable_media_stream(true);
         webkit_settings.set_enable_webrtc(true);
         webkit_settings.set_enable_page_cache(!initial_settings.memory_saver);
+        apply_webkit_graphics_settings(&webkit_settings);
 
         if !is_private
             && let Some(session) = webkit6::NetworkSession::default()

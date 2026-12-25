@@ -1,11 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, GestureClick, Image, Label, ListItem, ListView,
+    Align, Box as GtkBox, Button, DropDown, Fixed, GestureClick, Image, Label, ListItem, ListView,
     NoSelection, Orientation, Overflow, Overlay, PolicyType, Popover, ProgressBar, Revealer,
     RevealerTransitionType, Scale, ScrolledWindow, SearchEntry, Separator, SignalListItemFactory,
     Stack, Switch, Window, gdk, gio, glib, pango,
@@ -91,6 +91,12 @@ pub struct LibrarySidebar {
     horizontal_slot: GtkBox,
     stack: Stack,
     header_title: Label,
+    rail_items_box: GtkBox,
+    rail_indicator_layer: Fixed,
+    rail_indicator: GtkBox,
+    indicator_y: Rc<Cell<f64>>,
+    indicator_initialized: Rc<Cell<bool>>,
+    indicator_tick: Rc<RefCell<Option<gtk4::TickCallbackId>>>,
     rail_buttons: Rc<RefCell<Vec<(LibrarySection, Button)>>>,
     current_section: Rc<Cell<LibrarySection>>,
     is_open: Rc<Cell<bool>>,
@@ -132,11 +138,32 @@ impl LibrarySidebar {
         rail_box.set_valign(Align::Fill);
         rail_box.add_css_class("library-rail");
 
+        let rail_overlay = Overlay::new();
+        rail_overlay.set_valign(Align::Center);
+        rail_overlay.set_vexpand(true);
+        rail_overlay.set_halign(Align::Fill);
+
+        let rail_indicator_layer = Fixed::new();
+        rail_indicator_layer.set_halign(Align::Fill);
+        rail_indicator_layer.set_valign(Align::Fill);
+        rail_indicator_layer.set_can_target(false);
+        rail_indicator_layer.set_can_focus(false);
+
+        let rail_indicator = GtkBox::new(Orientation::Vertical, 0);
+        rail_indicator.add_css_class("library-rail-indicator");
+        rail_indicator.set_can_target(false);
+        rail_indicator.set_can_focus(false);
+        rail_indicator.set_visible(false);
+        rail_indicator_layer.put(&rail_indicator, 0.0, 0.0);
+
         let rail_items_box = GtkBox::new(Orientation::Vertical, 6);
         rail_items_box.set_valign(Align::Center);
-        rail_items_box.set_vexpand(true);
         rail_items_box.set_halign(Align::Fill);
-        rail_box.append(&rail_items_box);
+
+        rail_overlay.set_child(Some(&rail_indicator_layer));
+        rail_overlay.add_overlay(&rail_items_box);
+        rail_overlay.set_measure_overlay(&rail_items_box, true);
+        rail_box.append(&rail_overlay);
 
         let back_btn = Button::from_icon_name("go-previous-symbolic");
         back_btn.set_has_frame(false);
@@ -242,6 +269,10 @@ impl LibrarySidebar {
 
         stack.set_visible_child_name(LibrarySection::History.as_str());
 
+        let indicator_y = Rc::new(Cell::new(0.0_f64));
+        let indicator_initialized = Rc::new(Cell::new(false));
+        let indicator_tick: Rc<RefCell<Option<gtk4::TickCallbackId>>> = Rc::new(RefCell::new(None));
+
         let sidebar = Self {
             rail_revealer,
             content_root,
@@ -249,6 +280,12 @@ impl LibrarySidebar {
             horizontal_slot,
             stack,
             header_title,
+            rail_items_box: rail_items_box.clone(),
+            rail_indicator_layer,
+            rail_indicator,
+            indicator_y,
+            indicator_initialized,
+            indicator_tick,
             rail_buttons: rail_buttons.clone(),
             current_section,
             is_open,
@@ -336,8 +373,8 @@ impl LibrarySidebar {
     }
 
     pub fn open_section(&self, section: LibrarySection) {
-        self.select_section(section);
         let was_open = self.is_open.get();
+        self.select_section(section);
         self.is_open.set(true);
         self.rail_revealer.set_visible(true);
         self.rail_revealer.set_reveal_child(true);
@@ -346,6 +383,10 @@ impl LibrarySidebar {
             self.horizontal_revealer.set_reveal_child(true);
         }
         if !was_open {
+            let sb = self.clone();
+            glib::idle_add_local_once(move || {
+                sb.move_indicator(sb.current_section.get(), false);
+            });
             (self.on_open_changed)(true);
         }
     }
@@ -400,7 +441,67 @@ impl LibrarySidebar {
         }
     }
 
+    fn move_indicator(&self, section: LibrarySection, animate: bool) {
+        let target_btn = self
+            .rail_buttons
+            .borrow()
+            .iter()
+            .find(|(s, _)| *s == section)
+            .map(|(_, btn)| btn.clone());
+        let Some(btn) = target_btn else {
+            return;
+        };
+        let Some(bounds) = btn.compute_bounds(&self.rail_items_box) else {
+            return;
+        };
+        let width = self.rail_items_box.width();
+        let height = bounds.height().round() as i32;
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        let target_y = bounds.y() as f64;
+
+        if let Some(id) = self.indicator_tick.borrow_mut().take() {
+            id.remove();
+        }
+
+        self.rail_indicator.set_size_request(width, height);
+        self.rail_indicator.set_visible(true);
+
+        let start_y = self.indicator_y.get();
+        if !animate || !self.indicator_initialized.get() || (target_y - start_y).abs() < 0.5 {
+            self.rail_indicator_layer
+                .move_(&self.rail_indicator, 0.0, target_y);
+            self.indicator_y.set(target_y);
+            self.indicator_initialized.set(true);
+            return;
+        }
+
+        const DURATION_MS: f64 = 200.0;
+        let start_time = Instant::now();
+        let layer = self.rail_indicator_layer.clone();
+        let indicator_y = self.indicator_y.clone();
+        let indicator_tick = self.indicator_tick.clone();
+
+        let id = self.rail_indicator.add_tick_callback(move |widget, _| {
+            let elapsed = start_time.elapsed().as_secs_f64() * 1000.0;
+            let t = (elapsed / DURATION_MS).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let y = start_y + (target_y - start_y) * eased;
+            layer.move_(widget, 0.0, y);
+            indicator_y.set(y);
+            if t >= 1.0 {
+                indicator_tick.borrow_mut().take();
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+        *self.indicator_tick.borrow_mut() = Some(id);
+    }
+
     fn select_section(&self, section: LibrarySection) {
+        let should_animate = self.is_open.get() && self.indicator_initialized.get();
         self.current_section.set(section);
         self.header_title.set_text(section.title());
         self.stack.set_visible_child_name(section.as_str());
@@ -412,6 +513,7 @@ impl LibrarySidebar {
                 btn.remove_css_class("active");
             }
         }
+        self.move_indicator(section, should_animate);
 
         match section {
             LibrarySection::History => (self.refresh_history)(),
